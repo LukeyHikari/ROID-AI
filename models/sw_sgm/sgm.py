@@ -1,20 +1,114 @@
 from shared_vgg import createSharedVGG19
 from fpn_connector import FPN
+import super_pixel_pooling as spp
+import color_segmentation as cs
+import color_matching as cm
+
+import torch
+import torchvision.transforms as transforms
+import cv2
+import numpy as np
 
 if __name__ == "__main__":
-    # Load 2 Gengas
-    input_frame_0 = 1
-    input_frame_1 = 2
-
+    # Arguments. Placeholders for now; to replace with argument input
+    use_gpu = True
+    target_size = (1280, 720) 
 
     # Create the shared VGG19 model
     shared_vgg19 = createSharedVGG19()
+    if use_gpu:
+        shared_vgg19 = shared_vgg19.cuda()
+    toTensor = transforms.ToTensor()
+    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], 
+                                        std=[0.229, 0.224, 0.225])
 
     # Create the FPN connector
     fpn = FPN(out_channels=256)
 
+    # Load the images
+    # TODO: Add actual image path loading from dataset
+    input_frame_0 = cv2.imread("placeholder1.jpg") # Placeholder path for the first image
+    input_frame_1 = cv2.imread("placeholder2.jpg") # Placeholder path for the second image
+
+    # Resize the images to the target size for VGG19 input
+    input_frame_0_resized = cv2.resize(input_frame_0, target_size)
+    input_frame_1_resized = cv2.resize(input_frame_1, target_size)
+
+    # --- Color piece segmentation --- #
+    # Get the contours
+    frame0_contour = cs.get_contour(input_frame_0_resized, 2, 20, [10,10,10]).astype(np.uint8)
+    frame1_contour = cs.get_contour(input_frame_1_resized, 2, 20, [10,10,10]).astype(np.uint8)
+    # frame0_contour = cs.get_contour(input_frame_0_resized, 1, 20, [30,40,30]).astype(np.uint8)
+    # frame1_contour = cs.get_contour(input_frame_1_resized, 1, 20, [30,40,30]).astype(np.uint8)
+
+    ret, binaryMap0 = cv2.threshold(frame0_contour, 220, 255, cv2.THRESH_BINARY)
+    ret, binaryMap1 = cv2.threshold(frame1_contour, 220, 255, cv2.THRESH_BINARY)
+
+    # Fill the contours and squeeze the segmentation map to get final color piece labels 
+    segmentation_map0 = cs.trapped_ball_processed(binaryMap0, input_frame_0_resized)
+    segmentation_map1 = cs.trapped_ball_processed(binaryMap1, input_frame_1_resized)
+    label_map0 = cs.squeeze_label_map(segmentation_map0)
+    label_map1 = cs.squeeze_label_map(segmentation_map1)
+
     # Extract features from the Gengas and create the FPN feature maps
-    feat0 = shared_vgg19(input_frame_0)
-    feat1 = shared_vgg19(input_frame_1)
-    fpn0 = fpn(feat0)
-    fpn1 = fpn(feat1)
+    frame0_rgb = cv2.cvtColor(input_frame_0_resized, cv2.COLOR_BGR2RGB)
+    frame1_rgb = cv2.cvtColor(input_frame_1_resized, cv2.COLOR_BGR2RGB)
+    frame0_tensor = normalize(toTensor(frame0_rgb/255), dtype=torch.float)
+    frame0_tensor = frame0_tensor.unsqueeze(0) 
+    frame1_tensor = normalize(toTensor(frame1_rgb/255), dtype=torch.float)
+    frame1_tensor = frame1_tensor.unsqueeze(0)
+
+    if use_gpu:
+        frame0_tensor = frame0_tensor.cuda()
+        frame1_tensor = frame1_tensor.cuda()
+
+    # --- Shared weight VGG19 feature extraction --- #
+    featx1_0, featx2_0, featx4_0, featx8_0, featx16_0 = shared_vgg19(frame0_tensor)
+    featx1_1, featx2_1, featx4_1, featx8_1, featx16_1 = shared_vgg19(frame1_tensor)
+
+    # --- FPN Creation --- #
+    fpn0 = fpn([featx1_0, featx2_0, featx4_0, featx8_0, featx16_0])
+    fpn1 = fpn([featx1_1, featx2_1, featx4_1, featx8_1, featx16_1])
+
+    # --- Super pixel pooling --- #
+    # Downsample the label maps
+    label_map0_x2 = label_map0[1::2, 1::2]
+    label_map0_x4 = label_map0_x2[1::2, 1::2]
+    label_map0_x8 = label_map0_x4[1::2, 1::2]
+    label_map1_x2 = label_map1[1::2, 1::2]
+    label_map1_x4 = label_map1_x2[1::2, 1::2]
+    label_map1_x8 = label_map1_x4[1::2, 1::2]
+
+    # Perform super pixel pooling
+    featx1_pool0 = spp.superpixel_pooling(featx1_0[0], label_map0, use_gpu)
+    featx2_pool0 = spp.superpixel_pooling(featx2_0[0], label_map0_x2, use_gpu)
+    featx4_pool0 = spp.superpixel_pooling(featx4_0[0], label_map0_x4, use_gpu)
+    featx8_pool0 = spp.superpixel_pooling(featx8_0[0], label_map0_x8, use_gpu)
+    featx1_pool1 = spp.superpixel_pooling(featx1_1[0], label_map1, use_gpu)
+    featx2_pool1 = spp.superpixel_pooling(featx2_1[0], label_map1_x2, use_gpu)
+    featx4_pool1 = spp.superpixel_pooling(featx4_1[0], label_map1_x4, use_gpu)
+    featx8_pool1 = spp.superpixel_pooling(featx8_1[0], label_map1_x8, use_gpu)
+
+    feat_pool0 = torch.cat([featx1_pool0, featx2_pool0, featx4_pool0, featx8_pool0], dim=0)
+    feat_pool1 = torch.cat([featx1_pool1, featx2_pool1, featx4_pool1, featx8_pool1], dim=0)
+
+    # --- Color piece matching --- #
+    # Get prerequisites for color piece matching: affinity metrics, centroids, superpixel counts
+    affinity_metric0, affinity_metric1 = cm.get_affinity_metric(feat_pool0, feat_pool1)
+    centroid0_X, centroid0_Y, centroid1_X, centroid1_Y = cm.get_centroids(label_map0, label_map1, use_gpu)
+    superpixel_count0 = spp.superpixel_count(label_map0)
+    superpixel_count1 = spp.superpixel_count(label_map1)
+
+    # Get the matching degree matrix
+    matching_degree_matrix = cm.get_matching_degree_matrix(label_map0, label_map1, affinity_metric0, affinity_metric1, centroid0_X, centroid0_Y,
+                                                        centroid1_X, centroid1_Y, superpixel_count0, superpixel_count1)
+    
+    # Get the forward and backward map
+    matching_metadata = cm.get_directional_map_metadata(matching_degree_matrix)
+    piece_rank_0to1, matching_direction_0to1, sorted_correlation_map0 = matching_metadata[:3] 
+    piece_rank_1to0, matching_direction_1to0, sorted_correlation_map1 = matching_metadata[3:]
+
+    # Print the number of matched pixels
+    # TODO: Add actual pixel counting based on the matching direction maps and the label maps
+
+    # TODO: Finish the flow generation portion

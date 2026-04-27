@@ -1,7 +1,6 @@
 import numpy as np
 import torch
 from torch_scatter import scatter_mean
-from torch_scatter import scatter_add
 
 def superpixel_count (label_map):
     _, pixel_counts = np.unique(label_map, return_counts=True)
