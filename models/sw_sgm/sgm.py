@@ -3,6 +3,7 @@ from fpn_connector import FPN
 import super_pixel_pooling as spp
 import color_segmentation as cs
 import color_matching as cm
+import coarse_flow as cf
 
 import torch
 import torchvision.transforms as transforms
@@ -13,6 +14,7 @@ if __name__ == "__main__":
     # Arguments. Placeholders for now; to replace with argument input
     use_gpu = True
     target_size = (1280, 720) 
+    ranking_sum_threshold = 10
 
     # Create the shared VGG19 model
     shared_vgg19 = createSharedVGG19()
@@ -100,15 +102,32 @@ if __name__ == "__main__":
     superpixel_count1 = spp.superpixel_count(label_map1)
 
     # Get the matching degree matrix
-    matching_degree_matrix = cm.get_matching_degree_matrix(label_map0, label_map1, affinity_metric0, affinity_metric1, centroid0_X, centroid0_Y,
-                                                        centroid1_X, centroid1_Y, superpixel_count0, superpixel_count1)
+    matching_degree_matrix = cm.get_matching_degree_matrix(label_map0, label_map1,
+                                                            affinity_metric0, affinity_metric1,
+                                                            centroid0_X, centroid0_Y, centroid1_X, centroid1_Y,
+                                                            superpixel_count0, superpixel_count1)
     
     # Get the forward and backward map
     matching_metadata = cm.get_directional_map_metadata(matching_degree_matrix)
     piece_rank_0to1, matching_direction_0to1, sorted_correlation_map0 = matching_metadata[:3] 
     piece_rank_1to0, matching_direction_1to0, sorted_correlation_map1 = matching_metadata[3:]
 
-    # Print the number of matched pixels
-    # TODO: Add actual pixel counting based on the matching direction maps and the label maps
+    # Get the number of reliable matches in the bidirectional maps based on the ranking sum threshold
+    matched_pixel_count_0to1 = (piece_rank_0to1 < ranking_sum_threshold).sum()
+    matched_pixel_count_1to0 = (piece_rank_1to0 < ranking_sum_threshold).sum()
+    total_matches = (matched_pixel_count_0to1 + matched_pixel_count_1to0) / 2
 
-    # TODO: Finish the flow generation portion
+    # --- Coarse flow computation --- #
+    coarse_guidance_flow_0to1 = cf.get_coarse_flow(label_map0, label_map1,
+                                                    input_frame_0_resized, input_frame_1_resized,
+                                                    piece_rank_0to1, matching_direction_0to1, sorted_correlation_map0,
+                                                    centroid0_X, centroid0_Y, centroid1_X, centroid1_Y,
+                                                    rank_sum_thr=ranking_sum_threshold, use_gpu=use_gpu)
+    coarse_guidance_flow_1to0 = cf.get_coarse_flow(label_map1, label_map0,
+                                                    input_frame_1_resized, input_frame_0_resized,
+                                                    piece_rank_1to0, matching_direction_1to0, sorted_correlation_map1.transpose(1,0),
+                                                    centroid1_X, centroid1_Y, centroid0_X, centroid0_Y,
+                                                    rank_sum_thr=ranking_sum_threshold, use_gpu=use_gpu)
+    coarse_guidance_flow_1to0 = None
+
+    
