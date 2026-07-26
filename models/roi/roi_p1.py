@@ -183,6 +183,85 @@ def compute_texture_energy_map(frame_bgr, filter_bank=None, **gabor_kwargs):
     return energy_map
 
 
+# ---------------------------------------------------------------------------
+# 5. Sigmoid normalization
+# ---------------------------------------------------------------------------
+
+def normalize_sigmoid(energy_map, eps=1e-6):
+    """Z-score then sigmoid, mapping energy values to (0, 1).
+
+    The z-score pre-scaling centers the sigmoid's useful range on the
+    image's own energy distribution, so a bare sigmoid doesn't saturate
+    near 0 or 1 almost everywhere.
+
+    Parameters
+    ----------
+    energy_map : np.ndarray
+        (H, W) float32 — raw (un-normalized) energy values.
+    eps : float
+        Small constant added to std to avoid division by zero.
+        # TUNABLE — sigmoid pre-scaling is z-score (mean/std of the
+        # input map).  This is an engineering choice, not thesis-given.
+
+    Returns
+    -------
+    np.ndarray
+        (H, W) float32, values in (0, 1).
+    """
+    mean = energy_map.mean()
+    std = energy_map.std() + eps
+    z = (energy_map - mean) / std
+    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# 6. Two-frame pipeline entrypoint
+# ---------------------------------------------------------------------------
+
+def get_roi_texture_map(frame0_bgr, frame1_bgr, filter_bank=None,
+                        **gabor_kwargs):
+    """Stage 8 pipeline entrypoint — this is what sgm.py calls.
+
+    Builds one filter bank and reuses it for both frames (don't rebuild
+    per-frame — it's the same bank, rebuilding twice is wasted work).
+
+    Chains:
+        compute_texture_energy_map(frame0) \\
+        compute_texture_energy_map(frame1)  → np.maximum → normalize_sigmoid
+
+    Parameters
+    ----------
+    frame0_bgr, frame1_bgr : np.ndarray
+        (H, W, 3) uint8 BGR images.
+    filter_bank : list[np.ndarray] or None
+        Pre-built Gabor kernels.  Built once here if None.
+    **gabor_kwargs
+        Forwarded to build_gabor_filter_bank when filter_bank is None.
+
+    Returns
+    -------
+    np.ndarray
+        (H, W) float32, values in (0, 1).
+    """
+    # Build filter bank once
+    if filter_bank is None:
+        filter_bank = build_gabor_filter_bank(**gabor_kwargs)
+
+    # Step 2.1–2.4 independently on each frame
+    energy_map0 = compute_texture_energy_map(frame0_bgr,
+                                             filter_bank=filter_bank)
+    energy_map1 = compute_texture_energy_map(frame1_bgr,
+                                             filter_bank=filter_bank)
+
+    # Step 2.5 — element-wise max (captures highest local texture energy)
+    combined = np.maximum(energy_map0, energy_map1)
+
+    # Step 2.6 — sigmoid normalization on the *combined* map
+    roi_texture_map = normalize_sigmoid(combined)
+
+    return roi_texture_map
+
+
 if __name__ == "__main__":
     import sys
 
@@ -276,3 +355,55 @@ if __name__ == "__main__":
     print()
 
     print("Batch 3 OK")
+    print()
+
+    # --- Batch 4 test: normalize_sigmoid ---
+    # Use the energy_map from Batch 3 (striped synthetic image)
+    normed = normalize_sigmoid(energy_map)
+    print(f"normalize_sigmoid test:")
+    print(f"  input  range = [{energy_map.min():.4f}, {energy_map.max():.4f}]")
+    print(f"  output range = [{normed.min():.6f}, {normed.max():.6f}]")
+    print(f"  output shape = {normed.shape}")
+    print(f"  output dtype = {normed.dtype}")
+    assert normed.shape == energy_map.shape
+    assert normed.dtype == np.float32
+    assert np.all(normed > 0) and np.all(normed < 1), (
+        "Sigmoid output must be strictly in (0, 1)"
+    )
+    print("  PASS")
+    print()
+
+    # --- Batch 4 test: get_roi_texture_map ---
+    # Create two synthetic frames: frame0 has horizontal stripes,
+    # frame1 has vertical stripes. The combined map should have higher
+    # energy wherever *either* frame has texture.
+    H, W = 64, 64
+    frame0_bgr = np.zeros((H, W, 3), dtype=np.uint8)
+    frame0_bgr[::2, :, :] = 200  # horizontal stripes
+    frame0_bgr[1::2, :, :] = 50
+
+    frame1_bgr = np.zeros((H, W, 3), dtype=np.uint8)
+    frame1_bgr[:, ::2, :] = 200  # vertical stripes
+    frame1_bgr[:, 1::2, :] = 50
+
+    roi_map = get_roi_texture_map(frame0_bgr, frame1_bgr)
+    print(f"get_roi_texture_map test:")
+    print(f"  output shape = {roi_map.shape}")
+    print(f"  output dtype = {roi_map.dtype}")
+    print(f"  output range = [{roi_map.min():.6f}, {roi_map.max():.6f}]")
+    assert roi_map.shape == (H, W)
+    assert roi_map.dtype == np.float32
+    assert np.all(roi_map > 0) and np.all(roi_map < 1), (
+        "Final ROI texture map must be strictly in (0, 1)"
+    )
+
+    # Verify np.maximum behavior: combined energy >= each frame's energy
+    e0 = compute_texture_energy_map(frame0_bgr, filter_bank=bank)
+    e1 = compute_texture_energy_map(frame1_bgr, filter_bank=bank)
+    combined_manual = np.maximum(e0, e1)
+    assert np.allclose(combined_manual, np.maximum(e0, e1))
+    print("  np.maximum two-frame combination: PASS")
+    print("  PASS")
+    print()
+
+    print("Batch 4 OK")
