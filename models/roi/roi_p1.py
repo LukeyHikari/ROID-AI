@@ -262,148 +262,166 @@ def get_roi_texture_map(frame0_bgr, frame1_bgr, filter_bank=None,
     return roi_texture_map
 
 
+# ---------------------------------------------------------------------------
+# 7. Visualization helper (demo/testing only — NOT in the pipeline path)
+# ---------------------------------------------------------------------------
+
+def visualize_energy_map(map_2d, colormap=cv2.COLORMAP_JET):
+    """Min-max stretch a 2-D map to [0, 255] uint8 and apply a colormap.
+
+    Parameters
+    ----------
+    map_2d : np.ndarray
+        (H, W) float32, any value range.
+    colormap : int
+        OpenCV colormap constant (default: cv2.COLORMAP_JET).
+
+    Returns
+    -------
+    np.ndarray
+        (H, W, 3) BGR uint8, suitable for cv2.imwrite.
+    """
+    lo = map_2d.min()
+    hi = map_2d.max()
+    if hi - lo < 1e-9:
+        # Constant map — avoid division by zero, return mid-gray
+        gray = np.full_like(map_2d, 128, dtype=np.uint8)
+    else:
+        gray = ((map_2d - lo) / (hi - lo) * 255.0).astype(np.uint8)
+    return cv2.applyColorMap(gray, colormap)
+
+
+# ---------------------------------------------------------------------------
+# CLI (§5 of roi_p1.md)
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import sys
+    import os
+    import argparse
 
-    # --- Batch 1 check (filter bank) ---
+    parser = argparse.ArgumentParser(
+        description="ROI Texture Map (Stage 8) — standalone CLI.",
+    )
+    subparsers = parser.add_subparsers(dest="mode", required=True)
+
+    # -- single mode --
+    sp_single = subparsers.add_parser(
+        "single",
+        help="Run texture energy on a single image.",
+    )
+    sp_single.add_argument("image_path", help="Path to input image.")
+    sp_single.add_argument("--width", type=int, default=1280)
+    sp_single.add_argument("--height", type=int, default=720)
+    sp_single.add_argument("--out", default="out_roi_p1/",
+                           help="Output directory.")
+
+    # -- pair mode --
+    sp_pair = subparsers.add_parser(
+        "pair",
+        help="Run two-frame ROI texture map (full Stage 8 pipeline).",
+    )
+    sp_pair.add_argument("frame0_path", help="Path to frame 0.")
+    sp_pair.add_argument("frame1_path", help="Path to frame 1.")
+    sp_pair.add_argument("--width", type=int, default=1280)
+    sp_pair.add_argument("--height", type=int, default=720)
+    sp_pair.add_argument("--out", default="out_roi_p1/",
+                         help="Output directory.")
+
+    args = parser.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+
+    target_size = (args.width, args.height)
+
+    # Build filter bank once (reused across modes/frames)
+    print("Building Gabor filter bank...")
+    sys.stdout.flush()
     bank = build_gabor_filter_bank()
-    print(f"Filter count : {len(bank)}")
-    for i, k in enumerate(bank):
-        print(f"  kernel[{i}] shape={k.shape}  dtype={k.dtype}")
-    print("Batch 1 OK")
-    print()
+    print(f"  {len(bank)} kernels built.")
+    sys.stdout.flush()
 
-    # --- Batch 2 unit test: energy_pooling numeric check ---
-    # Spec vector from roi_p1.md §2.4 / §6:
-    #   [0.80, 0.20, 0.10, 0.15, 0.90, 0.25, 0.10, 0.20]
-    #   sum-of-squares = 1.635, sqrt(1.635) ≈ 1.27868
-    #   (roi_p1.md quotes ≈1.2767 / sqrt(1.63) — minor rounding;
-    #    actual sum is 1.635 not 1.63)
-    test_vec = np.array([0.80, 0.20, 0.10, 0.15, 0.90, 0.25, 0.10, 0.20],
-                        dtype=np.float32)
-    result = float(energy_pooling(test_vec))
-    expected = float(np.sqrt(np.sum(test_vec ** 2)))  # 1.27868...
-    print(f"energy_pooling unit test:")
-    print(f"  input    = {test_vec.tolist()}")
-    print(f"  result   = {result:.6f}")
-    print(f"  expected = {expected:.6f}")
-    print(f"  diff     = {abs(result - expected):.2e}")
-    assert abs(result - expected) < 1e-6, (
-        f"energy_pooling mismatch: got {result}, expected {expected}"
-    )
-    print("  PASS")
-    print()
+    if args.mode == "single":
+        # --- single mode ---
+        print(f"Loading image: {args.image_path}")
+        sys.stdout.flush()
+        img = cv2.imread(args.image_path)
+        if img is None:
+            print(f"ERROR: could not read {args.image_path}", file=sys.stderr)
+            sys.exit(1)
+        img = cv2.resize(img, target_size)
+        print(f"  Resized to {target_size[0]}x{target_size[1]}")
+        sys.stdout.flush()
 
-    # --- Batch 2 smoke test: apply_gabor_filter_bank on synthetic image ---
-    H, W = 64, 64
-    synthetic = np.random.rand(H, W).astype(np.float32)
-    responses = apply_gabor_filter_bank(synthetic, bank)
-    print(f"apply_gabor_filter_bank smoke test:")
-    print(f"  input shape  = ({H}, {W})")
-    print(f"  output shape = {responses.shape}")
-    print(f"  output dtype = {responses.dtype}")
-    assert responses.shape == (len(bank), H, W), (
-        f"Shape mismatch: {responses.shape} vs expected ({len(bank)}, {H}, {W})"
-    )
-    assert responses.dtype == np.float32
-    print(f"  min={responses.min():.4f}  max={responses.max():.4f}  (signed, may be negative)")
-    print("  PASS")
-    print()
+        print("Computing texture energy map...")
+        sys.stdout.flush()
+        energy_map = compute_texture_energy_map(img, filter_bank=bank)
 
-    # --- Batch 2 integration: full chain on synthetic image ---
-    energy = energy_pooling(responses)
-    print(f"energy_pooling on image:")
-    print(f"  output shape = {energy.shape}")
-    print(f"  output dtype = {energy.dtype}")
-    assert energy.shape == (H, W)
-    assert energy.dtype == np.float32
-    print(f"  min={energy.min():.4f}  max={energy.max():.4f}  (all non-negative)")
-    assert np.all(energy >= 0), "Energy values must be non-negative"
-    print("  PASS")
-    print()
+        print("Applying sigmoid normalization...")
+        sys.stdout.flush()
+        normed = normalize_sigmoid(energy_map)
 
-    print("Batch 2 OK")
-    print()
+        print(f"  shape = {normed.shape}")
+        print(f"  dtype = {normed.dtype}")
+        print(f"  min   = {normed.min():.6f}")
+        print(f"  max   = {normed.max():.6f}")
+        print(f"  mean  = {normed.mean():.6f}")
+        sys.stdout.flush()
 
-    # --- Batch 3 test: compute_texture_energy_map on synthetic BGR image ---
-    H, W = 64, 64
-    # Create a synthetic BGR image with some texture (horizontal stripes)
-    synthetic_bgr = np.zeros((H, W, 3), dtype=np.uint8)
-    synthetic_bgr[::2, :, :] = 200  # alternating bright/dark rows
-    synthetic_bgr[1::2, :, :] = 50
+        # Save outputs
+        npy_path = os.path.join(args.out, "texture_energy_single.npy")
+        np.save(npy_path, normed)
+        print(f"  Saved .npy  : {npy_path}")
+        sys.stdout.flush()
 
-    energy_map = compute_texture_energy_map(synthetic_bgr, filter_bank=bank)
-    print(f"compute_texture_energy_map test:")
-    print(f"  input shape  = {synthetic_bgr.shape}  dtype={synthetic_bgr.dtype}")
-    print(f"  output shape = {energy_map.shape}")
-    print(f"  output dtype = {energy_map.dtype}")
-    assert energy_map.shape == (H, W), (
-        f"Shape mismatch: {energy_map.shape} vs expected ({H}, {W})"
-    )
-    assert energy_map.dtype == np.float32
-    assert np.all(energy_map >= 0), "Energy values must be non-negative"
-    print(f"  min={energy_map.min():.4f}  max={energy_map.max():.4f}")
+        vis = visualize_energy_map(normed)
+        png_path = os.path.join(args.out, "texture_energy_single.png")
+        cv2.imwrite(png_path, vis)
+        print(f"  Saved .png  : {png_path}")
+        sys.stdout.flush()
 
-    # Also test the auto-build path (filter_bank=None)
-    energy_map_auto = compute_texture_energy_map(synthetic_bgr)
-    assert energy_map_auto.shape == (H, W)
-    assert np.allclose(energy_map, energy_map_auto), (
-        "Auto-built filter bank should produce identical results"
-    )
-    print("  auto-build path matches: PASS")
-    print("  PASS")
-    print()
+        print("Done (single mode).")
 
-    print("Batch 3 OK")
-    print()
+    elif args.mode == "pair":
+        # --- pair mode ---
+        print(f"Loading frame 0: {args.frame0_path}")
+        sys.stdout.flush()
+        frame0 = cv2.imread(args.frame0_path)
+        if frame0 is None:
+            print(f"ERROR: could not read {args.frame0_path}", file=sys.stderr)
+            sys.exit(1)
+        frame0 = cv2.resize(frame0, target_size)
 
-    # --- Batch 4 test: normalize_sigmoid ---
-    # Use the energy_map from Batch 3 (striped synthetic image)
-    normed = normalize_sigmoid(energy_map)
-    print(f"normalize_sigmoid test:")
-    print(f"  input  range = [{energy_map.min():.4f}, {energy_map.max():.4f}]")
-    print(f"  output range = [{normed.min():.6f}, {normed.max():.6f}]")
-    print(f"  output shape = {normed.shape}")
-    print(f"  output dtype = {normed.dtype}")
-    assert normed.shape == energy_map.shape
-    assert normed.dtype == np.float32
-    assert np.all(normed > 0) and np.all(normed < 1), (
-        "Sigmoid output must be strictly in (0, 1)"
-    )
-    print("  PASS")
-    print()
+        print(f"Loading frame 1: {args.frame1_path}")
+        sys.stdout.flush()
+        frame1 = cv2.imread(args.frame1_path)
+        if frame1 is None:
+            print(f"ERROR: could not read {args.frame1_path}", file=sys.stderr)
+            sys.exit(1)
+        frame1 = cv2.resize(frame1, target_size)
 
-    # --- Batch 4 test: get_roi_texture_map ---
-    # Create two synthetic frames: frame0 has horizontal stripes,
-    # frame1 has vertical stripes. The combined map should have higher
-    # energy wherever *either* frame has texture.
-    H, W = 64, 64
-    frame0_bgr = np.zeros((H, W, 3), dtype=np.uint8)
-    frame0_bgr[::2, :, :] = 200  # horizontal stripes
-    frame0_bgr[1::2, :, :] = 50
+        print(f"  Resized both to {target_size[0]}x{target_size[1]}")
+        sys.stdout.flush()
 
-    frame1_bgr = np.zeros((H, W, 3), dtype=np.uint8)
-    frame1_bgr[:, ::2, :] = 200  # vertical stripes
-    frame1_bgr[:, 1::2, :] = 50
+        print("Computing ROI texture map (two-frame pipeline)...")
+        sys.stdout.flush()
+        roi_map = get_roi_texture_map(frame0, frame1, filter_bank=bank)
 
-    roi_map = get_roi_texture_map(frame0_bgr, frame1_bgr)
-    print(f"get_roi_texture_map test:")
-    print(f"  output shape = {roi_map.shape}")
-    print(f"  output dtype = {roi_map.dtype}")
-    print(f"  output range = [{roi_map.min():.6f}, {roi_map.max():.6f}]")
-    assert roi_map.shape == (H, W)
-    assert roi_map.dtype == np.float32
-    assert np.all(roi_map > 0) and np.all(roi_map < 1), (
-        "Final ROI texture map must be strictly in (0, 1)"
-    )
+        print(f"  shape = {roi_map.shape}")
+        print(f"  dtype = {roi_map.dtype}")
+        print(f"  min   = {roi_map.min():.6f}")
+        print(f"  max   = {roi_map.max():.6f}")
+        print(f"  mean  = {roi_map.mean():.6f}")
+        sys.stdout.flush()
 
-    # Verify np.maximum behavior: combined energy >= each frame's energy
-    e0 = compute_texture_energy_map(frame0_bgr, filter_bank=bank)
-    e1 = compute_texture_energy_map(frame1_bgr, filter_bank=bank)
-    combined_manual = np.maximum(e0, e1)
-    assert np.allclose(combined_manual, np.maximum(e0, e1))
-    print("  np.maximum two-frame combination: PASS")
-    print("  PASS")
-    print()
+        # Save outputs
+        npy_path = os.path.join(args.out, "roi_texture_map_pair.npy")
+        np.save(npy_path, roi_map)
+        print(f"  Saved .npy  : {npy_path}")
+        sys.stdout.flush()
 
-    print("Batch 4 OK")
+        vis = visualize_energy_map(roi_map)
+        png_path = os.path.join(args.out, "roi_texture_map_pair.png")
+        cv2.imwrite(png_path, vis)
+        print(f"  Saved .png  : {png_path}")
+        sys.stdout.flush()
+
+        print("Done (pair mode).")
