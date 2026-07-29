@@ -1,4 +1,5 @@
 import torch.nn as nn
+import torchvision.models as models
 
 def createSharedVGG19():
     sharedVgg19 = SharedVgg19(layers=[2, 7, 12, 21, 30], requires_grad=False)
@@ -12,7 +13,7 @@ class SharedVgg19(nn.Module):
         from torchvision import models
 
         # Load the pretrained VGG19 model and extract its features
-        vgg_pretrained_features = models.vgg19(pretrained=True).features
+        vgg_pretrained_features = models.vgg19(weights=models.VGG19_Weights.IMAGENET1K_V1).features
 
         # Store the selected layers for later use
         self.selected_layers = layers

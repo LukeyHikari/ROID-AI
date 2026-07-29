@@ -5,7 +5,6 @@ import numpy as np
 import cv2
 from skimage import filters
 
-
 from color_segmentation_util.thinning import thinning
 from color_segmentation_util.trapped_ball import trapped_ball_fill_multi, flood_fill_multi, mark_fill, build_fill_map, merge_fill, \
     show_fill_map, my_merge_fill
@@ -37,7 +36,7 @@ def squeeze_label_map(label_map):
     # Gets all unique labels and their counts, then sorts the labels by their counts
     labels, counts = np.unique(ret_label_map, return_counts=True)
     label_orders = np.argsort(counts)
-    
+
     # Reassigns labels in the label map based on the sorted order of their counts
     # Creates contiguous labels (0, 1, 2, ...) based on color piece size
     for ord_id, ord_val in enumerate(label_orders):

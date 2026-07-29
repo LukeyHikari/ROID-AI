@@ -49,6 +49,3 @@ class FPN(nn.Module):
         fpn = [p1, p2, p3, p4, p5]
 
         return fpn
-
-        
-        

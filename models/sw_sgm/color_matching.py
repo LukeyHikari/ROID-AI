@@ -16,8 +16,8 @@ def get_centroids(label_map0, label_map1, use_gpu):
     gridX, gridY = np.meshgrid(np.arange(lW), np.arange(lH))
 
     # Flatten the grids and label maps
-    gridX_flattened = torch.tensor(gridX.astype(np.float), requires_grad=False).reshape(lH*lW)
-    gridY_flattened = torch.tensor(gridY.astype(np.float), requires_grad=False).reshape(lH*lW)
+    gridX_flattened = torch.tensor(gridX.astype(np.float32), requires_grad=False).reshape(lH*lW)
+    gridY_flattened = torch.tensor(gridY.astype(np.float32), requires_grad=False).reshape(lH*lW)
     label_map0_flattened = torch.tensor(label_map0.reshape(lH*lW), dtype=torch.long)
     label_map1_flattened = torch.tensor(label_map1.reshape(lH*lW), dtype=torch.long)
 
@@ -49,11 +49,15 @@ def get_matching_degree_matrix(label_map0, label_map1, affinity_metric0, affinit
     lH, lW = label_map0.shape
     maxDistance = np.linalg.norm([lH, lW])
     # maxSizeDenominator = lH*lW
-    matching_degree_matrix = torch.zeros(color_piece_count0, color_piece_count1)
+
+    label_num0 = len(np.unique(label_map0))
+    label_num1 = len(np.unique(label_map1))
+    
+    matching_degree_matrix = torch.zeros(len(np.unique(label_map0)), len(np.unique(label_map1)))
 
     # Get the matching degree matrix
-    for x in range(superpixel_count0):
-        for y in range(superpixel_count1):
+    for x in range(label_num0):
+        for y in range(label_num1):
             matching_degree_matrix[x,y] = torch.sum(torch.min(affinity_metric0[:, x], affinity_metric1[:, y]))
 
             # Size Penalty

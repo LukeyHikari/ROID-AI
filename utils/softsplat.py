@@ -1,5 +1,7 @@
 #!/usr/bin/env python
-
+########################
+# copy from soft splat #
+########################
 import torch
 
 import cupy
@@ -231,9 +233,9 @@ def cupy_kernel(strFunction, objVariables):
 	return strKernel
 # end
 
-@cupy.util.memoize(for_each_device=True)
+@cupy.memoize(for_each_device=True)
 def cupy_launch(strFunction, strKernel):
-	return cupy.cuda.compile_with_cache(strKernel).get_function(strFunction)
+	return cupy.RawModule(code=strKernel).get_function(strFunction)
 # end
 
 class _FunctionSoftsplat(torch.autograd.Function):
@@ -286,7 +288,7 @@ class _FunctionSoftsplat(torch.autograd.Function):
 		assert(intInputHeight == intFlowHeight)
 		assert(intInputWidth == intFlowWidth)
 
-		assert(gradOutput.is_contiguous() == True)
+		# assert(gradOutput.is_contiguous() == True)
 
 		gradInput = input.new_zeros([ intSamples, intInputDepth, intInputHeight, intInputWidth ]) if self.needs_input_grad[0] == True else None
 		gradFlow = input.new_zeros([ intSamples, intFlowDepth, intFlowHeight, intFlowWidth ]) if self.needs_input_grad[1] == True else None

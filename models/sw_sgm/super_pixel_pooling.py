@@ -8,7 +8,7 @@ def superpixel_count (label_map):
     # Simple util function to count the number of pixel per superpixel
     return pixel_counts
 
-def superpixel_pooling(label_map, feature_map, use_gpu = False):
+def superpixel_pooling(feature_map, label_map, use_gpu = False):
     fC, fH, fW = feature_map.shape
     lH, lW = label_map.shape
 
