@@ -10,6 +10,105 @@ import torchvision.transforms as transforms
 import cv2
 import numpy as np
 
+# TODO: Add utilization of FPN features in the coarse flow computation for better guidance.
+
+def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=True):
+    """
+    Runs the full SGM pipeline on two BGR numpy images.
+    Returns (coarse_flow_0to1, coarse_flow_1to0) as CHW float numpy arrays.
+    """
+    shared_vgg19 = createSharedVGG19()
+    if use_gpu:
+        shared_vgg19 = shared_vgg19.cuda()
+
+    toTensor = transforms.ToTensor()
+    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                                     std=[0.229, 0.224, 0.225])
+
+    # ── Resize ────────────────────────────────────────────────────────────────
+    img0_rs = cv2.resize(img0_bgr, tar_size)
+    img1_rs = cv2.resize(img1_bgr, tar_size)
+
+    # ── Color piece segmentation ──────────────────────────────────────────────
+    frame0_contour = cs.get_contour(img0_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
+    frame1_contour = cs.get_contour(img1_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
+
+    _, binMap0 = cv2.threshold(frame0_contour, 220, 255, cv2.THRESH_BINARY)
+    _, binMap1 = cv2.threshold(frame1_contour, 220, 255, cv2.THRESH_BINARY)
+
+    label_map0 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap0, img0_rs))
+    label_map1 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap1, img1_rs))
+
+    # ── VGG19 feature extraction ──────────────────────────────────────────────
+    frame0_rgb = cv2.cvtColor(img0_rs, cv2.COLOR_BGR2RGB)
+    frame1_rgb = cv2.cvtColor(img1_rs, cv2.COLOR_BGR2RGB)
+
+    frame0_t = normalize(toTensor((frame0_rgb / 255.).astype(np.float32))).unsqueeze(0)
+    frame1_t = normalize(toTensor((frame1_rgb / 255.).astype(np.float32))).unsqueeze(0)
+
+    if use_gpu:
+        frame0_t = frame0_t.cuda()
+        frame1_t = frame1_t.cuda()
+
+    with torch.no_grad():
+        featx1_0, featx2_0, featx4_0, featx8_0, _ = shared_vgg19(frame0_t)
+        featx1_1, featx2_1, featx4_1, featx8_1, _ = shared_vgg19(frame1_t)
+
+    # ── Superpixel pooling ────────────────────────────────────────────────────
+    lm0_x2 = label_map0[1::2, 1::2]
+    lm0_x4 = lm0_x2[1::2, 1::2]
+    lm0_x8 = lm0_x4[1::2, 1::2]
+    lm1_x2 = label_map1[1::2, 1::2]
+    lm1_x4 = lm1_x2[1::2, 1::2]
+    lm1_x8 = lm1_x4[1::2, 1::2]
+
+    feat_pool0 = torch.cat([
+        spp.superpixel_pooling(featx1_0[0], label_map0, use_gpu),
+        spp.superpixel_pooling(featx2_0[0], lm0_x2,    use_gpu),
+        spp.superpixel_pooling(featx4_0[0], lm0_x4,    use_gpu),
+        spp.superpixel_pooling(featx8_0[0], lm0_x8,    use_gpu),
+    ], dim=0)
+
+    feat_pool1 = torch.cat([
+        spp.superpixel_pooling(featx1_1[0], label_map1, use_gpu),
+        spp.superpixel_pooling(featx2_1[0], lm1_x2,    use_gpu),
+        spp.superpixel_pooling(featx4_1[0], lm1_x4,    use_gpu),
+        spp.superpixel_pooling(featx8_1[0], lm1_x8,    use_gpu),
+    ], dim=0)
+
+    # ── Color piece matching ──────────────────────────────────────────────────
+    affinity_metric0, affinity_metric1 = cm.get_affinity_metric(feat_pool0, feat_pool1)
+    centroid0_X, centroid0_Y, centroid1_X, centroid1_Y = cm.get_centroids(label_map0, label_map1, use_gpu)
+    superpixel_count0 = spp.superpixel_count(label_map0)
+    superpixel_count1 = spp.superpixel_count(label_map1)
+
+    matching_degree_matrix = cm.get_matching_degree_matrix(
+        label_map0, label_map1,
+        affinity_metric0, affinity_metric1,
+        centroid0_X, centroid0_Y, centroid1_X, centroid1_Y,
+        superpixel_count0, superpixel_count1
+    )
+
+    meta = cm.get_directional_map_metadata(matching_degree_matrix)
+    piece_rank_0to1, matching_direction_0to1, sorted_corrmap0 = meta[:3]
+    piece_rank_1to0, matching_direction_1to0, sorted_corrmap1 = meta[3:]
+
+    # ── Coarse flow ───────────────────────────────────────────────────────────
+    coarse_flow_0to1, _ = cf.get_coarse_flow(
+        label_map0, label_map1, img0_rs, img1_rs,
+        piece_rank_0to1, matching_direction_0to1, sorted_corrmap0,
+        centroid0_X, centroid0_Y, centroid1_X, centroid1_Y,
+        rank_sum_thr=rank_sum_thr, use_gpu=use_gpu
+    )
+    coarse_flow_1to0, _ = cf.get_coarse_flow(
+        label_map1, label_map0, img1_rs, img0_rs,
+        piece_rank_1to0, matching_direction_1to0, sorted_corrmap1.transpose(1, 0),
+        centroid1_X, centroid1_Y, centroid0_X, centroid0_Y,
+        rank_sum_thr=rank_sum_thr, use_gpu=use_gpu
+    )
+
+    return coarse_flow_0to1, coarse_flow_1to0
+
 if __name__ == "__main__":
     # Arguments. Placeholders for now; to replace with argument input
     use_gpu = True
@@ -56,7 +155,7 @@ if __name__ == "__main__":
     frame0_rgb = cv2.cvtColor(input_frame_0_resized, cv2.COLOR_BGR2RGB)
     frame1_rgb = cv2.cvtColor(input_frame_1_resized, cv2.COLOR_BGR2RGB)
     frame0_tensor = normalize(toTensor(frame0_rgb/255), dtype=torch.float)
-    frame0_tensor = frame0_tensor.unsqueeze(0) 
+    frame0_tensor = frame0_tensor.unsqueeze(0)
     frame1_tensor = normalize(toTensor(frame1_rgb/255), dtype=torch.float)
     frame1_tensor = frame1_tensor.unsqueeze(0)
 
@@ -128,6 +227,3 @@ if __name__ == "__main__":
                                                     piece_rank_1to0, matching_direction_1to0, sorted_correlation_map1.transpose(1,0),
                                                     centroid1_X, centroid1_Y, centroid0_X, centroid0_Y,
                                                     rank_sum_thr=ranking_sum_threshold, use_gpu=use_gpu)
-    coarse_guidance_flow_1to0 = None
-
-    

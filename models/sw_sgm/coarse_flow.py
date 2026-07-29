@@ -69,8 +69,8 @@ def get_deformable_flow(flowObj, frame0, label_mask_0, box_1,
     union_rate = 1
     if warp_func is not None:
         # Convert the patch flow and mask to tensors for warping
-        patch_flow_tensor = torch.Tensor(patch_flow.transpose([2,0,1])).unsqueeze(0) # -> (1, 2, H, W)
-        fwarp_mask_tensor = torch.Tensor(mask1_patch_pad).unsqueeze(0).unsqueeze(0) # -> (1, 1, H, W)
+        patch_flow_tensor = torch.Tensor(patch_flow.transpose([2,0,1])).unsqueeze(0).contiguous() # -> (1, 2, H, W)
+        fwarp_mask_tensor = torch.Tensor(mask1_patch_pad).unsqueeze(0).unsqueeze(0).contiguous() # -> (1, 1, H, W)
 
         # Forward warp the mask to get union rate for reliability verification of the flow estimation
         # Use softsplat forward warp if GPU is available for better warping quality; otherwise, use the alternative forward warp
@@ -119,7 +119,7 @@ def get_coarse_flow(label_map0, label_map1, frame0, frame1,
     color_patch2 = show_fill_map(label_map1)
 
     # Initialize the optical flow estimation object (DIS) and set its parameters
-    flowObj = cv2.optflow.createOptFlow_DIS(cv2.optflow.DISOpticalFlow_PRESET_MEDIUM)
+    flowObj = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     flowObj.setVariationalRefinementIterations(25)
     flowObj.setFinestScale(0) # max 6
     flowObj.setGradientDescentIterations(50)
