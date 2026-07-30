@@ -1,6 +1,6 @@
 import numpy as np
 import torch
-import torch_scatter as scatter_mean
+from torch_scatter import scatter_mean
 
 def get_affinity_metric(feat_pool0, feat_pool1):
     feat_pool0_tmp = feat_pool0 - feat_pool0.min(dim=0)[0]

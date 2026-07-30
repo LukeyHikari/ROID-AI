@@ -10,8 +10,6 @@ import torchvision.transforms as transforms
 import cv2
 import numpy as np
 
-# TODO: Add utilization of FPN features in the coarse flow computation for better guidance.
-
 def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=True):
     """
     Runs the full SGM pipeline on two BGR numpy images.
@@ -51,9 +49,25 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=T
         frame1_t = frame1_t.cuda()
 
     with torch.no_grad():
-        featx1_0, featx2_0, featx4_0, featx8_0, _ = shared_vgg19(frame0_t)
-        featx1_1, featx2_1, featx4_1, featx8_1, _ = shared_vgg19(frame1_t)
+        featx1_0, featx2_0, featx4_0, featx8_0, featx16_0 = shared_vgg19(frame0_t)
+        featx1_1, featx2_1, featx4_1, featx8_1, featx16_1 = shared_vgg19(frame1_t)
 
+    vgg_features_0 = [featx1_0, featx2_0, featx4_0, featx8_0, featx16_0]
+    vgg_features_1 = [featx1_1, featx2_1, featx4_1, featx8_1, featx16_1]
+
+    # ── FPN Connection ──────────────────────────────────────────────
+    fpn = FPN(out_channels=256)
+    if use_gpu:
+        fpn = fpn.cuda()
+
+    fpn_features_0 = fpn(vgg_features_0)
+    fpn_features_1 = fpn(vgg_features_1)
+    # For debugging: check the shapes of the FPN features
+    # print("Printing shapes of FPN features for both images:")
+    # for i, (f0, f1) in enumerate(zip(fpn_features_0, fpn_features_1), start=1):
+    #     print(f"  p{i} (frame0): {f0.shape}, dtype={f0.dtype}, device={f0.device}")
+    #     print(f"  p{i} (frame1): {f1.shape}, dtype={f1.dtype}, device={f1.device}")
+    
     # ── Superpixel pooling ────────────────────────────────────────────────────
     lm0_x2 = label_map0[1::2, 1::2]
     lm0_x4 = lm0_x2[1::2, 1::2]
@@ -107,7 +121,7 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=T
         rank_sum_thr=rank_sum_thr, use_gpu=use_gpu
     )
 
-    return coarse_flow_0to1, coarse_flow_1to0
+    return coarse_flow_0to1, coarse_flow_1to0, fpn_features_0, fpn_features_1
 
 if __name__ == "__main__":
     # Arguments. Placeholders for now; to replace with argument input
