@@ -5,29 +5,43 @@ import color_segmentation as cs
 import color_matching as cm
 import coarse_flow as cf
 
+import os
+import sys
+import time
+import argparse
+
 import torch
 import torchvision.transforms as transforms
 import cv2
 import numpy as np
 
-def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=True):
-    """
-    Runs the full SGM pipeline on two BGR numpy images.
-    Returns (coarse_flow_0to1, coarse_flow_1to0) as CHW float numpy arrays.
-    """
-    shared_vgg19 = createSharedVGG19()
-    if use_gpu:
-        shared_vgg19 = shared_vgg19.cuda()
 
-    toTensor = transforms.ToTensor()
-    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                                     std=[0.229, 0.224, 0.225])
+def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, use_gpu=True,
+            shared_vgg19=None, fpn=None, toTensor=None, normalize=None):
+    if shared_vgg19 is None:
+        shared_vgg19 = createSharedVGG19()
+        if use_gpu:
+            shared_vgg19 = shared_vgg19.cuda()
+        shared_vgg19.eval()
 
-    # ── Resize ────────────────────────────────────────────────────────────────
+    if fpn is None:
+        fpn = FPN(out_channels=256)
+        if use_gpu:
+            fpn = fpn.cuda()
+        fpn.eval()
+
+    if toTensor is None:
+        toTensor = transforms.ToTensor()
+
+    if normalize is None:
+        normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                                          std=[0.229, 0.224, 0.225])
+
+    # ── Resize ────────────────────────────────────────────────────────────
     img0_rs = cv2.resize(img0_bgr, tar_size)
     img1_rs = cv2.resize(img1_bgr, tar_size)
 
-    # ── Color piece segmentation ──────────────────────────────────────────────
+    # ── Color piece segmentation ─────────────────────────────────────────
     frame0_contour = cs.get_contour(img0_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
     frame1_contour = cs.get_contour(img1_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
 
@@ -37,7 +51,7 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=T
     label_map0 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap0, img0_rs))
     label_map1 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap1, img1_rs))
 
-    # ── VGG19 feature extraction ──────────────────────────────────────────────
+    # ── VGG19 feature extraction (shared weights, single instance) ──────────
     frame0_rgb = cv2.cvtColor(img0_rs, cv2.COLOR_BGR2RGB)
     frame1_rgb = cv2.cvtColor(img1_rs, cv2.COLOR_BGR2RGB)
 
@@ -52,23 +66,14 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=T
         featx1_0, featx2_0, featx4_0, featx8_0, featx16_0 = shared_vgg19(frame0_t)
         featx1_1, featx2_1, featx4_1, featx8_1, featx16_1 = shared_vgg19(frame1_t)
 
-    vgg_features_0 = [featx1_0, featx2_0, featx4_0, featx8_0, featx16_0]
-    vgg_features_1 = [featx1_1, featx2_1, featx4_1, featx8_1, featx16_1]
+        vgg_features_0 = [featx1_0, featx2_0, featx4_0, featx8_0, featx16_0]
+        vgg_features_1 = [featx1_1, featx2_1, featx4_1, featx8_1, featx16_1]
 
-    # ── FPN Connection ──────────────────────────────────────────────
-    fpn = FPN(out_channels=256)
-    if use_gpu:
-        fpn = fpn.cuda()
+        # ── FPN Connection (all 5 levels; SGM below only uses the first 4) ──
+        fpn_features_0 = fpn(vgg_features_0)
+        fpn_features_1 = fpn(vgg_features_1)
 
-    fpn_features_0 = fpn(vgg_features_0)
-    fpn_features_1 = fpn(vgg_features_1)
-    # For debugging: check the shapes of the FPN features
-    # print("Printing shapes of FPN features for both images:")
-    # for i, (f0, f1) in enumerate(zip(fpn_features_0, fpn_features_1), start=1):
-    #     print(f"  p{i} (frame0): {f0.shape}, dtype={f0.dtype}, device={f0.device}")
-    #     print(f"  p{i} (frame1): {f1.shape}, dtype={f1.dtype}, device={f1.device}")
-    
-    # ── Superpixel pooling ────────────────────────────────────────────────────
+    # ── Superpixel pooling ────────────────────────────────────────────────
     lm0_x2 = label_map0[1::2, 1::2]
     lm0_x4 = lm0_x2[1::2, 1::2]
     lm0_x8 = lm0_x4[1::2, 1::2]
@@ -76,23 +81,25 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=T
     lm1_x4 = lm1_x2[1::2, 1::2]
     lm1_x8 = lm1_x4[1::2, 1::2]
 
-    feat_pool0 = torch.cat([
-        spp.superpixel_pooling(featx1_0[0], label_map0, use_gpu),
-        spp.superpixel_pooling(featx2_0[0], lm0_x2,    use_gpu),
-        spp.superpixel_pooling(featx4_0[0], lm0_x4,    use_gpu),
-        spp.superpixel_pooling(featx8_0[0], lm0_x8,    use_gpu),
-    ], dim=0)
+    with torch.no_grad():
+        feat_pool0 = torch.cat([
+            spp.superpixel_pooling(featx1_0[0], label_map0, use_gpu),
+            spp.superpixel_pooling(featx2_0[0], lm0_x2, use_gpu),
+            spp.superpixel_pooling(featx4_0[0], lm0_x4, use_gpu),
+            spp.superpixel_pooling(featx8_0[0], lm0_x8, use_gpu),
+        ], dim=0)
 
-    feat_pool1 = torch.cat([
-        spp.superpixel_pooling(featx1_1[0], label_map1, use_gpu),
-        spp.superpixel_pooling(featx2_1[0], lm1_x2,    use_gpu),
-        spp.superpixel_pooling(featx4_1[0], lm1_x4,    use_gpu),
-        spp.superpixel_pooling(featx8_1[0], lm1_x8,    use_gpu),
-    ], dim=0)
+        feat_pool1 = torch.cat([
+            spp.superpixel_pooling(featx1_1[0], label_map1, use_gpu),
+            spp.superpixel_pooling(featx2_1[0], lm1_x2, use_gpu),
+            spp.superpixel_pooling(featx4_1[0], lm1_x4, use_gpu),
+            spp.superpixel_pooling(featx8_1[0], lm1_x8, use_gpu),
+        ], dim=0)
 
-    # ── Color piece matching ──────────────────────────────────────────────────
+    # ── Color piece matching ──────────────────────────────────────────────
     affinity_metric0, affinity_metric1 = cm.get_affinity_metric(feat_pool0, feat_pool1)
-    centroid0_X, centroid0_Y, centroid1_X, centroid1_Y = cm.get_centroids(label_map0, label_map1, use_gpu)
+    centroid0_X, centroid0_Y, centroid1_X, centroid1_Y = cm.get_centroids(
+        label_map0, label_map1, use_gpu)
     superpixel_count0 = spp.superpixel_count(label_map0)
     superpixel_count1 = spp.superpixel_count(label_map1)
 
@@ -107,7 +114,7 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=T
     piece_rank_0to1, matching_direction_0to1, sorted_corrmap0 = meta[:3]
     piece_rank_1to0, matching_direction_1to0, sorted_corrmap1 = meta[3:]
 
-    # ── Coarse flow ───────────────────────────────────────────────────────────
+    # ── Coarse flow ─────────────────────────────────────────────────────
     coarse_flow_0to1, _ = cf.get_coarse_flow(
         label_map0, label_map1, img0_rs, img1_rs,
         piece_rank_0to1, matching_direction_0to1, sorted_corrmap0,
@@ -123,121 +130,129 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(1280, 720), rank_sum_thr=10, use_gpu=T
 
     return coarse_flow_0to1, coarse_flow_1to0, fpn_features_0, fpn_features_1
 
-if __name__ == "__main__":
-    # Arguments. Placeholders for now; to replace with argument input
-    use_gpu = True
-    target_size = (1280, 720) 
-    ranking_sum_threshold = 10
 
-    # Create the shared VGG19 model
+def _to_np(x):
+    if torch.is_tensor(x):
+        return x.detach().cpu().numpy()
+    return np.asarray(x)
+
+
+def _load_triplet_frames(triplet_folder):
+    """Loads the first and last frame of a triplet folder (I0, I1 — the
+    interpolation endpoints; the middle frame is GT, not SGM/FPN input)."""
+    frame_names = sorted(os.listdir(triplet_folder))
+    img0 = cv2.imread(os.path.join(triplet_folder, frame_names[0]))
+    img1 = cv2.imread(os.path.join(triplet_folder, frame_names[-1]))
+    if img0 is None or img1 is None:
+        raise FileNotFoundError(f"Could not read frames in {triplet_folder}")
+    return img0, img1
+
+
+if __name__ == "__main__":
+    # ------------------------------------------------------------------ #
+    # Dataset precompute mode: loops over an ATD-12K split (train_10k or
+    # test_2k_540p), runs run_sgm() on every triplet, and saves:
+    #   <output_root>/<triplet_id>/sgm_flow13.npy
+    #   <output_root>/<triplet_id>/sgm_flow31.npy
+    #   <output_root>/<triplet_id>/fpn_1.npz   (keys: p1..p5)
+    #   <output_root>/<triplet_id>/fpn_2.npz   (keys: p1..p5)
+    #
+    # Resolution fixed at 960x540 (paper's fine-tuning stage). No cropping,
+    # flipping, or triplet-order reversal here — those are training-time
+    # dataloader augmentations applied on top of this output, not baked in.
+    # Same script/behavior for train and test splits; existing output is
+    # overwritten on rerun.
+    #
+    # Usage (run from inside models/sw_sgm/, where this file and its
+    # sibling modules — shared_vgg.py, fpn_connector.py, etc. — live):
+    #
+    #   cd models/sw_sgm
+    #
+    #   python sgm.py ../../datasets/ATD-12K/test_2k_540p ../../datasets/ATD-12K/test_2k_sgmfpn_pre_calc --use_gpu
+    #   python sgm.py ../../datasets/ATD-12K/train_10k ../../datasets/ATD-12K/train_10k_sgmfpn_pre_calc --use_gpu
+    # ------------------------------------------------------------------ #
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input_root")
+    parser.add_argument("output_root")
+    parser.add_argument("--start_idx", type=int, default=0)
+    parser.add_argument("--end_idx", type=int, default=None)
+    parser.add_argument("--height", type=int, default=960,
+                         help="passed as tar_size[0] -> cv2.resize width slot")
+    parser.add_argument("--width", type=int, default=540,
+                         help="passed as tar_size[1] -> cv2.resize height slot")
+    parser.add_argument("--rank_sum_thr", type=int, default=10)
+    parser.add_argument("--use_gpu", action="store_true")
+    args = parser.parse_args()
+
+    tar_size = (args.height, args.width)  # cv2.resize expects (width, height)
+    use_gpu = args.use_gpu
+
+    if not os.path.exists(args.output_root):
+        os.makedirs(args.output_root)
+
+    print(f"use gpu: {use_gpu}")
+    print(f"target size (w,h) passed to cv2.resize: {tar_size}")
+    sys.stdout.flush()
+
+    # Build models ONCE, reused for every triplet in the loop.
     shared_vgg19 = createSharedVGG19()
+    fpn = FPN(out_channels=256)
+    shared_vgg19.eval()
+    fpn.eval()
     if use_gpu:
         shared_vgg19 = shared_vgg19.cuda()
+        fpn = fpn.cuda()
+
     toTensor = transforms.ToTensor()
-    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], 
-                                        std=[0.229, 0.224, 0.225])
+    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                                      std=[0.229, 0.224, 0.225])
 
-    # Create the FPN connector
-    fpn = FPN(out_channels=256)
+    folder_list = sorted(os.listdir(args.input_root))
+    end_idx = len(folder_list) if args.end_idx is None else args.end_idx
+    total = end_idx - args.start_idx
+    t_start = time.time()
 
-    # Load the images
-    # TODO: Add actual image path loading from dataset
-    input_frame_0 = cv2.imread("placeholder1.jpg") # Placeholder path for the first image
-    input_frame_1 = cv2.imread("placeholder2.jpg") # Placeholder path for the second image
+    for i, folder in enumerate(folder_list[args.start_idx:end_idx]):
+        idx = i + args.start_idx
+        triplet_in = os.path.join(args.input_root, folder)
+        triplet_out = os.path.join(args.output_root, folder)
 
-    # Resize the images to the target size for VGG19 input
-    input_frame_0_resized = cv2.resize(input_frame_0, target_size)
-    input_frame_1_resized = cv2.resize(input_frame_1, target_size)
+        if not os.path.isdir(triplet_in):
+            continue
 
-    # --- Color piece segmentation --- #
-    # Get the contours
-    frame0_contour = cs.get_contour(input_frame_0_resized, 2, 20, [10,10,10]).astype(np.uint8)
-    frame1_contour = cs.get_contour(input_frame_1_resized, 2, 20, [10,10,10]).astype(np.uint8)
-    # frame0_contour = cs.get_contour(input_frame_0_resized, 1, 20, [30,40,30]).astype(np.uint8)
-    # frame1_contour = cs.get_contour(input_frame_1_resized, 1, 20, [30,40,30]).astype(np.uint8)
+        os.makedirs(triplet_out, exist_ok=True)
 
-    ret, binaryMap0 = cv2.threshold(frame0_contour, 220, 255, cv2.THRESH_BINARY)
-    ret, binaryMap1 = cv2.threshold(frame1_contour, 220, 255, cv2.THRESH_BINARY)
+        print(f"-- [{idx}/{end_idx - 1}] {folder}")
+        sys.stdout.flush()
 
-    # Fill the contours and squeeze the segmentation map to get final color piece labels 
-    segmentation_map0 = cs.trapped_ball_processed(binaryMap0, input_frame_0_resized)
-    segmentation_map1 = cs.trapped_ball_processed(binaryMap1, input_frame_1_resized)
-    label_map0 = cs.squeeze_label_map(segmentation_map0)
-    label_map1 = cs.squeeze_label_map(segmentation_map1)
+        try:
+            img0_bgr, img1_bgr = _load_triplet_frames(triplet_in)
 
-    # Extract features from the Gengas and create the FPN feature maps
-    frame0_rgb = cv2.cvtColor(input_frame_0_resized, cv2.COLOR_BGR2RGB)
-    frame1_rgb = cv2.cvtColor(input_frame_1_resized, cv2.COLOR_BGR2RGB)
-    frame0_tensor = normalize(toTensor(frame0_rgb/255), dtype=torch.float)
-    frame0_tensor = frame0_tensor.unsqueeze(0)
-    frame1_tensor = normalize(toTensor(frame1_rgb/255), dtype=torch.float)
-    frame1_tensor = frame1_tensor.unsqueeze(0)
+            flow_0to1, flow_1to0, fpn_features_0, fpn_features_1 = run_sgm(
+                img0_bgr, img1_bgr,
+                tar_size=tar_size,
+                rank_sum_thr=args.rank_sum_thr,
+                use_gpu=use_gpu,
+                shared_vgg19=shared_vgg19,
+                fpn=fpn,
+                toTensor=toTensor,
+                normalize=normalize,
+            )
 
-    if use_gpu:
-        frame0_tensor = frame0_tensor.cuda()
-        frame1_tensor = frame1_tensor.cuda()
+            fpn0_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_0)}
+            fpn1_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_1)}
 
-    # --- Shared weight VGG19 feature extraction --- #
-    featx1_0, featx2_0, featx4_0, featx8_0, featx16_0 = shared_vgg19(frame0_tensor)
-    featx1_1, featx2_1, featx4_1, featx8_1, featx16_1 = shared_vgg19(frame1_tensor)
+            np.save(os.path.join(triplet_out, "sgm_flow13.npy"), _to_np(flow_0to1))
+            np.save(os.path.join(triplet_out, "sgm_flow31.npy"), _to_np(flow_1to0))
+            np.savez(os.path.join(triplet_out, "fpn_1.npz"), **fpn0_dict)
+            np.savez(os.path.join(triplet_out, "fpn_2.npz"), **fpn1_dict)
 
-    # --- FPN Creation --- #
-    fpn0 = fpn([featx1_0, featx2_0, featx4_0, featx8_0, featx16_0])
-    fpn1 = fpn([featx1_1, featx2_1, featx4_1, featx8_1, featx16_1])
+        except Exception as e:
+            print(f"   !! FAILED on {folder}: {e}")
+            sys.stdout.flush()
+            continue
 
-    # --- Super pixel pooling --- #
-    # Downsample the label maps
-    label_map0_x2 = label_map0[1::2, 1::2]
-    label_map0_x4 = label_map0_x2[1::2, 1::2]
-    label_map0_x8 = label_map0_x4[1::2, 1::2]
-    label_map1_x2 = label_map1[1::2, 1::2]
-    label_map1_x4 = label_map1_x2[1::2, 1::2]
-    label_map1_x8 = label_map1_x4[1::2, 1::2]
-
-    # Perform super pixel pooling
-    featx1_pool0 = spp.superpixel_pooling(featx1_0[0], label_map0, use_gpu)
-    featx2_pool0 = spp.superpixel_pooling(featx2_0[0], label_map0_x2, use_gpu)
-    featx4_pool0 = spp.superpixel_pooling(featx4_0[0], label_map0_x4, use_gpu)
-    featx8_pool0 = spp.superpixel_pooling(featx8_0[0], label_map0_x8, use_gpu)
-    featx1_pool1 = spp.superpixel_pooling(featx1_1[0], label_map1, use_gpu)
-    featx2_pool1 = spp.superpixel_pooling(featx2_1[0], label_map1_x2, use_gpu)
-    featx4_pool1 = spp.superpixel_pooling(featx4_1[0], label_map1_x4, use_gpu)
-    featx8_pool1 = spp.superpixel_pooling(featx8_1[0], label_map1_x8, use_gpu)
-
-    feat_pool0 = torch.cat([featx1_pool0, featx2_pool0, featx4_pool0, featx8_pool0], dim=0)
-    feat_pool1 = torch.cat([featx1_pool1, featx2_pool1, featx4_pool1, featx8_pool1], dim=0)
-
-    # --- Color piece matching --- #
-    # Get prerequisites for color piece matching: affinity metrics, centroids, superpixel counts
-    affinity_metric0, affinity_metric1 = cm.get_affinity_metric(feat_pool0, feat_pool1)
-    centroid0_X, centroid0_Y, centroid1_X, centroid1_Y = cm.get_centroids(label_map0, label_map1, use_gpu)
-    superpixel_count0 = spp.superpixel_count(label_map0)
-    superpixel_count1 = spp.superpixel_count(label_map1)
-
-    # Get the matching degree matrix
-    matching_degree_matrix = cm.get_matching_degree_matrix(label_map0, label_map1,
-                                                            affinity_metric0, affinity_metric1,
-                                                            centroid0_X, centroid0_Y, centroid1_X, centroid1_Y,
-                                                            superpixel_count0, superpixel_count1)
-    
-    # Get the forward and backward map
-    matching_metadata = cm.get_directional_map_metadata(matching_degree_matrix)
-    piece_rank_0to1, matching_direction_0to1, sorted_correlation_map0 = matching_metadata[:3] 
-    piece_rank_1to0, matching_direction_1to0, sorted_correlation_map1 = matching_metadata[3:]
-
-    # Get the number of reliable matches in the bidirectional maps based on the ranking sum threshold
-    matched_pixel_count_0to1 = (piece_rank_0to1 < ranking_sum_threshold).sum()
-    matched_pixel_count_1to0 = (piece_rank_1to0 < ranking_sum_threshold).sum()
-    total_matches = (matched_pixel_count_0to1 + matched_pixel_count_1to0) / 2
-
-    # --- Coarse flow computation --- #
-    coarse_guidance_flow_0to1 = cf.get_coarse_flow(label_map0, label_map1,
-                                                    input_frame_0_resized, input_frame_1_resized,
-                                                    piece_rank_0to1, matching_direction_0to1, sorted_correlation_map0,
-                                                    centroid0_X, centroid0_Y, centroid1_X, centroid1_Y,
-                                                    rank_sum_thr=ranking_sum_threshold, use_gpu=use_gpu)
-    coarse_guidance_flow_1to0 = cf.get_coarse_flow(label_map1, label_map0,
-                                                    input_frame_1_resized, input_frame_0_resized,
-                                                    piece_rank_1to0, matching_direction_1to0, sorted_correlation_map1.transpose(1,0),
-                                                    centroid1_X, centroid1_Y, centroid0_X, centroid0_Y,
-                                                    rank_sum_thr=ranking_sum_threshold, use_gpu=use_gpu)
+    elapsed = time.time() - t_start
+    print(f"--- done. {total} triplets in {elapsed:.1f}s "
+          f"({elapsed / max(total, 1):.2f}s/triplet)")
