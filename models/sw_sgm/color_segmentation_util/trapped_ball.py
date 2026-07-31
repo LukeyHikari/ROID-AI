@@ -132,7 +132,7 @@ def trapped_ball_fill_multi(image, radius, method='mean', max_iter=1000):
     # Returns
         an array of fills' points.
     """
-    print('++ trapped-ball ' + str(radius))
+    # print('++ trapped-ball ' + str(radius))
 
     unfill_area = image
     filled_area, filled_area_size, result = [], [], []
@@ -207,7 +207,7 @@ def flood_fill_multi(image, max_iter=20000):
     # Returns
         an array of fills' points.
     """
-    print('floodfill')
+    # print('floodfill')
 
     unfill_area = image
     filled_area = []
@@ -359,7 +359,7 @@ def merge_fill(fillmap, max_iter=10):
     result = fillmap.copy()
 
     for i in range(max_iter):
-        print('merge ' + str(i + 1))
+        # print('merge ' + str(i + 1))
 
         result[np.where(fillmap == 0)] = 0
 
@@ -430,7 +430,7 @@ def my_merge_fill(in_image, fillmap, max_iter=10):
     result = fillmap.copy()
 
     for i in range(max_iter):
-        print('merge ' + str(i + 1))
+        # print('merge ' + str(i + 1))
 
         result[np.where(fillmap == 0)] = 0
 
@@ -457,7 +457,7 @@ def my_merge_fill(in_image, fillmap, max_iter=10):
             
         for j in fills.keys():
             f = fills[j]
-#             print('-- key: ', j)
+#             # print('-- key: ', j)
                 
             # ignore lines
             if f['id'] == 0:
@@ -500,14 +500,14 @@ def my_merge_fill(in_image, fillmap, max_iter=10):
 
                 # similariest region is selected
                 curHist = f['color_hist']
-#                 print(curHist)
+#                 # print(curHist)
 
                 for order_id, nbor_id in enumerate(ids):
                     nbor_hist = fills[nbor_id]['color_hist']
                     score = np.sum(np.min([curHist[np.newaxis,:], nbor_hist[np.newaxis,:]], axis=0))
-#                     print('nbor_id: ', nbor_id)
-#                     print(nbor_hist)
-#                     print('score: ', score)
+#                     # print('nbor_id: ', nbor_id)
+#                     # print(nbor_hist)
+#                     # print('score: ', score)
                     
                     if score > max_score:
                         max_score = score

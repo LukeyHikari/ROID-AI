@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 
-def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, use_gpu=True,
+def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, compute_fpn=False, use_gpu=True,
             shared_vgg19=None, fpn=None, toTensor=None, normalize=None):
     if shared_vgg19 is None:
         shared_vgg19 = createSharedVGG19()
@@ -70,10 +70,12 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, use_gpu=Tr
         vgg_features_1 = [featx1_1, featx2_1, featx4_1, featx8_1, featx16_1]
 
         # ── FPN Connection (all 5 levels; SGM below only uses the first 4) ──
-        fpn_features_0 = fpn(vgg_features_0)
-        fpn_features_1 = fpn(vgg_features_1)
+        if compute_fpn:
+            fpn_features_0 = fpn(vgg_features_0)
+            fpn_features_1 = fpn(vgg_features_1)
 
     # ── Superpixel pooling ────────────────────────────────────────────────
+    t_start = time.time()
     lm0_x2 = label_map0[1::2, 1::2]
     lm0_x4 = lm0_x2[1::2, 1::2]
     lm0_x8 = lm0_x4[1::2, 1::2]
@@ -115,6 +117,7 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, use_gpu=Tr
     piece_rank_1to0, matching_direction_1to0, sorted_corrmap1 = meta[3:]
 
     # ── Coarse flow ─────────────────────────────────────────────────────
+    t_start = time.time()
     coarse_flow_0to1, _ = cf.get_coarse_flow(
         label_map0, label_map1, img0_rs, img1_rs,
         piece_rank_0to1, matching_direction_0to1, sorted_corrmap0,
@@ -127,8 +130,9 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, use_gpu=Tr
         centroid1_X, centroid1_Y, centroid0_X, centroid0_Y,
         rank_sum_thr=rank_sum_thr, use_gpu=use_gpu
     )
-
-    return coarse_flow_0to1, coarse_flow_1to0, fpn_features_0, fpn_features_1
+    if compute_fpn:
+        return coarse_flow_0to1, coarse_flow_1to0, fpn_features_0, fpn_features_1
+    return coarse_flow_0to1, coarse_flow_1to0, None, None
 
 
 def _to_np(x):
@@ -182,6 +186,7 @@ if __name__ == "__main__":
     parser.add_argument("--width", type=int, default=540,
                          help="passed as tar_size[1] -> cv2.resize height slot")
     parser.add_argument("--rank_sum_thr", type=int, default=10)
+    parser.add_argument("--compute_fpn", action="store_true", help="if set, enables FPN computation and saves the FPN features to disk; otherwise, only SGM flow is computed")
     parser.add_argument("--use_gpu", action="store_true")
     args = parser.parse_args()
 
@@ -233,6 +238,7 @@ if __name__ == "__main__":
                 img0_bgr, img1_bgr,
                 tar_size=tar_size,
                 rank_sum_thr=args.rank_sum_thr,
+                compute_fpn=args.compute_fpn,
                 use_gpu=use_gpu,
                 shared_vgg19=shared_vgg19,
                 fpn=fpn,
@@ -240,13 +246,15 @@ if __name__ == "__main__":
                 normalize=normalize,
             )
 
-            fpn0_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_0)}
-            fpn1_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_1)}
+            if args.compute_fpn:
+                fpn0_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_0)}
+                fpn1_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_1)}
 
             np.save(os.path.join(triplet_out, "sgm_flow13.npy"), _to_np(flow_0to1))
             np.save(os.path.join(triplet_out, "sgm_flow31.npy"), _to_np(flow_1to0))
-            np.savez(os.path.join(triplet_out, "fpn_1.npz"), **fpn0_dict)
-            np.savez(os.path.join(triplet_out, "fpn_2.npz"), **fpn1_dict)
+            if args.compute_fpn:
+                np.savez(os.path.join(triplet_out, "fpn_1.npz"), **fpn0_dict)
+                np.savez(os.path.join(triplet_out, "fpn_2.npz"), **fpn1_dict)
 
         except Exception as e:
             print(f"   !! FAILED on {folder}: {e}")

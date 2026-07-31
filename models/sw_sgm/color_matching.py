@@ -38,45 +38,48 @@ def get_centroids(label_map0, label_map1, use_gpu):
 
 def get_matching_degree_matrix(label_map0, label_map1, affinity_metric0, affinity_metric1, centroid0_X, centroid0_Y,
                                     centroid1_X, centroid1_Y, superpixel_count0, superpixel_count1):
-    
-    # Get the number of color pieces from the label map
-    # color_piece_count0 = len(np.unique(label_map0))
-    # color_piece_count1 = len(np.unique(label_map1))
+
+    device = affinity_metric0.device
+
     color_piece_count0 = superpixel_count0
     color_piece_count1 = superpixel_count1
 
-    # Initialize the matching degree matrix and penalties requirements
     lH, lW = label_map0.shape
     maxDistance = np.linalg.norm([lH, lW])
-    # maxSizeDenominator = lH*lW
 
     label_num0 = len(np.unique(label_map0))
     label_num1 = len(np.unique(label_map1))
-    
-    matching_degree_matrix = torch.zeros(len(np.unique(label_map0)), len(np.unique(label_map1)))
 
-    # Get the matching degree matrix
-    for x in range(label_num0):
-        for y in range(label_num1):
-            matching_degree_matrix[x,y] = torch.sum(torch.min(affinity_metric0[:, x], affinity_metric1[:, y]))
+    # ── Base similarity: sum_n min(a0[n,x], a1[n,y]) for every (x,y) pair ──
+    # affinity_metric0: (N, K0), affinity_metric1: (N, K1)
+    # Broadcast to (N, K0, K1), take elementwise min, sum over N -> (K0, K1)
+    a0 = affinity_metric0.unsqueeze(2)  # (N, K0, 1)
+    a1 = affinity_metric1.unsqueeze(1)  # (N, 1, K1)
+    matching_degree_matrix = torch.minimum(a0, a1).sum(dim=0)  # (K0, K1)
 
-            # Size Penalty
-            num_pixels0 = float(superpixel_count0[x])
-            num_pixels1 = float(superpixel_count1[y])
+    # ── Size penalty (vectorized outer ratio) ──────────────────────────────
+    counts0 = torch.as_tensor(superpixel_count0, dtype=torch.float32, device=device)  # (K0,)
+    counts1 = torch.as_tensor(superpixel_count1, dtype=torch.float32, device=device)  # (K1,)
 
-            # AnimeInterp Repo version
-            size_difference = max(num_pixels0/num_pixels1, num_pixels1/num_pixels0)
-            if size_difference > 3:
-                matching_degree_matrix[x,y] -= size_difference / 20
+    ratio_a = counts0[:, None] / counts1[None, :]  # num0/num1
+    ratio_b = counts1[None, :] / counts0[:, None]  # num1/num0
+    size_difference = torch.maximum(ratio_a, ratio_b)  # (K0, K1)
 
-            # AnimeInterp Paper version
-            # size_difference = abs(num_pixels0 - num_pixels1) / maxSizeDenominator
-            # matching_degree_matrix[x,y] -= 0.05 * size_difference
+    size_mask = size_difference > 3
+    matching_degree_matrix = matching_degree_matrix - size_mask.float() * (size_difference / 20)
 
-            # Distance penalty 
-            distance = np.linalg.norm([centroid0_X[x] - centroid1_X[y], centroid0_Y[x] - centroid1_Y[y]])/maxDistance
-            if distance > 0.14:
-                matching_degree_matrix[x,y] -= distance / 5
+    # ── Distance penalty (vectorized outer distance) ───────────────────────
+    cx0 = torch.as_tensor(centroid0_X, dtype=torch.float32, device=device)
+    cy0 = torch.as_tensor(centroid0_Y, dtype=torch.float32, device=device)
+    cx1 = torch.as_tensor(centroid1_X, dtype=torch.float32, device=device)
+    cy1 = torch.as_tensor(centroid1_Y, dtype=torch.float32, device=device)
+
+    dx = cx0[:, None] - cx1[None, :]
+    dy = cy0[:, None] - cy1[None, :]
+    distance = torch.sqrt(dx**2 + dy**2) / maxDistance  # (K0, K1)
+
+    dist_mask = distance > 0.14
+    matching_degree_matrix = matching_degree_matrix - dist_mask.float() * (distance / 5)
 
     return matching_degree_matrix
 
