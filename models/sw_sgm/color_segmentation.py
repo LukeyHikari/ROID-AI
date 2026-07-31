@@ -54,26 +54,26 @@ def trapped_ball_processed(binary, in_image=None, do_merge=True):
     fill = trapped_ball_fill_multi(result, 3, method='max')
     fills += fill
     result = mark_fill(result, fill)
-    print('result num 3: ', len(fills))
+    # print('result num 3: ', len(fills))
     
     fill = trapped_ball_fill_multi(result, 2, method=None)
     fills += fill
     result = mark_fill(result, fill)
-    print('result num 2: ', len(fills))
+    # print('result num 2: ', len(fills))
     
     fill = trapped_ball_fill_multi(result, 1, method=None)
     fills += fill
     result = mark_fill(result, fill)
-    print('result num 1: ', len(fills))
+    # print('result num 1: ', len(fills))
 
     # Safety flood fill for areas not caught by trapped ball fill
     fill = flood_fill_multi(result)
     fills += fill
-    print('flood_fill_multi num 1: ', len(fills))
+    # print('flood_fill_multi num 1: ', len(fills))
 
     # Create the segmentation map
     fillmap = build_fill_map(result, fills)
-    # print('fillmap num: ', len(np.unique(fillmap)))
+    # # print('fillmap num: ', len(np.unique(fillmap)))
 
     # Merges over-segmented regions
     if do_merge:
@@ -118,21 +118,21 @@ if __name__ == "__main__":
     # tar_size = (640, 360)
     ######
 
-    print('use gpu: ', use_gpu)
+    # print('use gpu: ', use_gpu)
     sys.stdout.flush()
 
     if not os.path.exists(save_root):
         os.makedirs(save_root)
 
     folderList = sorted(os.listdir(folder_root))
-    print('folderList length: ', len(folderList))
+    # print('folderList length: ', len(folderList))
     for f_idx, folder in enumerate(folderList[start_idx:end_idx]):
         f_idx += start_idx
 
         input_subfolder = os.path.join(folder_root, folder)
         imgFileNames = sorted(os.listdir(input_subfolder))
-        print('-- [%d] %s'%(f_idx, folder))
-        print(imgFileNames)
+        # print('-- [%d] %s'%(f_idx, folder))
+        # print(imgFileNames)
 
         saveFolder = os.path.join(save_root, folder)
         labelMap1_savePath = os.path.join(saveFolder, 'labelmap_1.npy')
@@ -142,9 +142,9 @@ if __name__ == "__main__":
         #         binMap1 = np.load(labelMap1_savePath)
         #         binMap3 = np.load(labelMap2_savePath)
         #     except IOError:
-        #         print("labelmap file corrupted")
+        #         # print("labelmap file corrupted")
         #     else:
-        #         print("already generated")
+        #         # print("already generated")
         #         continue
 
         sys.stdout.flush()
@@ -166,7 +166,7 @@ if __name__ == "__main__":
         ret, binMap1 = cv2.threshold(boundImg1, 220, 255, cv2.THRESH_BINARY)
         ret, binMap3 = cv2.threshold(boundImg3, 220, 255, cv2.THRESH_BINARY)
 
-        print('- trapped_ball_processed()')
+        # print('- trapped_ball_processed()')
         sys.stdout.flush()
         fillMap1 = trapped_ball_processed(binMap1, img1_rs)
         fillMap3 = trapped_ball_processed(binMap3, img3_rs)
@@ -180,7 +180,7 @@ if __name__ == "__main__":
         
         np.save(labelMap1_savePath, labelMap1)
         np.save(labelMap2_savePath, labelMap3)
-        print('save to %s, %s'%(labelMap1_savePath, labelMap2_savePath))
+        # print('save to %s, %s'%(labelMap1_savePath, labelMap2_savePath))
         sys.stdout.flush()
 
         labelMap1_img = show_fill_map(labelMap1)

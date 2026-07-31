@@ -246,7 +246,6 @@ if __name__ == "__main__":
                 normalize=normalize,
             )
 
-            t_start_save = time.time()
             if args.compute_fpn:
                 fpn0_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_0)}
                 fpn1_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_1)}
@@ -256,7 +255,6 @@ if __name__ == "__main__":
             if args.compute_fpn:
                 np.savez(os.path.join(triplet_out, "fpn_1.npz"), **fpn0_dict)
                 np.savez(os.path.join(triplet_out, "fpn_2.npz"), **fpn1_dict)
-            print(f"   Saved outputs in {time.time() - t_start_save:.3f}s")
 
         except Exception as e:
             print(f"   !! FAILED on {folder}: {e}")
