@@ -233,7 +233,7 @@ if __name__ == "__main__":
 
         try:
             img0_bgr, img1_bgr = _load_triplet_frames(triplet_in)
-
+            t_start = time.time()
             flow_0to1, flow_1to0, fpn_features_0, fpn_features_1 = run_sgm(
                 img0_bgr, img1_bgr,
                 tar_size=tar_size,
@@ -255,6 +255,7 @@ if __name__ == "__main__":
             if args.compute_fpn:
                 np.savez(os.path.join(triplet_out, "fpn_1.npz"), **fpn0_dict)
                 np.savez(os.path.join(triplet_out, "fpn_2.npz"), **fpn1_dict)
+            print(f" -- Saved outputs in {time.time() - t_start:.3f}s")
 
         except Exception as e:
             print(f"   !! FAILED on {folder}: {e}")
