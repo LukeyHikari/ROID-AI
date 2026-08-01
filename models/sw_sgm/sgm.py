@@ -1,3 +1,15 @@
+import os
+# Must be set BEFORE numpy/cv2/torch (or anything importing them) is loaded.
+# Without this, each of the N worker processes in the Phase 1 Pool can have
+# its own internal OpenCV/BLAS thread pool spin up (often matching full
+# logical core count), causing N processes x N internal threads to compete
+# for the same physical cores — oversubscription that makes parallel Phase 1
+# slower than it should be instead of scaling cleanly with --num_workers.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 from shared_vgg import createSharedVGG19
 from fpn_connector import FPN
 import super_pixel_pooling as spp
@@ -5,19 +17,26 @@ import color_segmentation as cs
 import color_matching as cm
 import coarse_flow as cf
 
-import os
 import sys
 import time
 import argparse
+import multiprocessing  # for parallelizing the CPU-bound segmentation step
 
 import torch
 import torchvision.transforms as transforms
 import cv2
 import numpy as np
 
+cv2.setNumThreads(1)  # same reasoning as the env vars above, for OpenCV specifically
+
 
 def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, compute_fpn=False, use_gpu=True,
-            shared_vgg19=None, fpn=None, toTensor=None, normalize=None):
+            shared_vgg19=None, fpn=None, toTensor=None, normalize=None,
+            precomputed_seg=None):
+    # precomputed_seg: optional (img0_rs, img1_rs, label_map0, label_map1) tuple.
+    # If provided (e.g. produced ahead of time by a multiprocessing.Pool over
+    # the CPU-bound segmentation step), the resize + segmentation block below
+    # is skipped entirely instead of being redone here.
     if shared_vgg19 is None:
         shared_vgg19 = createSharedVGG19()
         if use_gpu:
@@ -37,19 +56,23 @@ def run_sgm(img0_bgr, img1_bgr, tar_size=(960, 540), rank_sum_thr=10, compute_fp
         normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                           std=[0.229, 0.224, 0.225])
 
-    # ── Resize ────────────────────────────────────────────────────────────
-    img0_rs = cv2.resize(img0_bgr, tar_size)
-    img1_rs = cv2.resize(img1_bgr, tar_size)
+    if precomputed_seg is not None:
+        # ── Resize + segmentation already done (parallel phase) ─────────
+        img0_rs, img1_rs, label_map0, label_map1 = precomputed_seg
+    else:
+        # ── Resize ────────────────────────────────────────────────────────
+        img0_rs = cv2.resize(img0_bgr, tar_size)
+        img1_rs = cv2.resize(img1_bgr, tar_size)
 
-    # ── Color piece segmentation ─────────────────────────────────────────
-    frame0_contour = cs.get_contour(img0_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
-    frame1_contour = cs.get_contour(img1_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
+        # ── Color piece segmentation ─────────────────────────────────────
+        frame0_contour = cs.get_contour(img0_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
+        frame1_contour = cs.get_contour(img1_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
 
-    _, binMap0 = cv2.threshold(frame0_contour, 220, 255, cv2.THRESH_BINARY)
-    _, binMap1 = cv2.threshold(frame1_contour, 220, 255, cv2.THRESH_BINARY)
+        _, binMap0 = cv2.threshold(frame0_contour, 220, 255, cv2.THRESH_BINARY)
+        _, binMap1 = cv2.threshold(frame1_contour, 220, 255, cv2.THRESH_BINARY)
 
-    label_map0 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap0, img0_rs))
-    label_map1 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap1, img1_rs))
+        label_map0 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap0, img0_rs))
+        label_map1 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap1, img1_rs))
 
     # ── VGG19 feature extraction (shared weights, single instance) ──────────
     frame0_rgb = cv2.cvtColor(img0_rs, cv2.COLOR_BGR2RGB)
@@ -141,6 +164,41 @@ def _to_np(x):
     return np.asarray(x)
 
 
+def _segment_triplet_worker(args):
+    """
+    Runs ONLY the CPU-bound resize + trapped-ball segmentation for one
+    triplet — no GPU work at all. Meant to be dispatched across processes
+    via multiprocessing.Pool, so each worker can run on its own CPU core
+    concurrently. Returns (folder, img0_rs, img1_rs, label_map0, label_map1)
+    on success, or (folder, None, None, None, None, error_str) on failure
+    so the failure can be logged and skipped without crashing the pool.
+    """
+    folder, triplet_in, tar_size = args
+    try:
+        t_seg_start = time.time()
+
+        img0_bgr, img1_bgr = _load_triplet_frames(triplet_in)
+        img0_rs = cv2.resize(img0_bgr, tar_size)
+        img1_rs = cv2.resize(img1_bgr, tar_size)
+
+        frame0_contour = cs.get_contour(img0_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
+        frame1_contour = cs.get_contour(img1_rs, 2, 20, [10, 10, 10]).astype(np.uint8)
+
+        _, binMap0 = cv2.threshold(frame0_contour, 220, 255, cv2.THRESH_BINARY)
+        _, binMap1 = cv2.threshold(frame1_contour, 220, 255, cv2.THRESH_BINARY)
+
+        label_map0 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap0, img0_rs))
+        label_map1 = cs.squeeze_label_map(cs.trapped_ball_processed(binMap1, img1_rs))
+
+        # seg_time = time.time() - t_seg_start
+        # print(f"   [{folder}] segmentation took {seg_time:.1f}s "
+        #       f"(pieces: {len(np.unique(label_map0))}, {len(np.unique(label_map1))})")
+
+        return (folder, img0_rs, img1_rs, label_map0, label_map1, None)
+    except Exception as e:
+        return (folder, None, None, None, None, str(e))
+
+
 def _load_triplet_frames(triplet_folder):
     """Loads the first and last frame of a triplet folder (I0, I1 — the
     interpolation endpoints; the middle frame is GT, not SGM/FPN input)."""
@@ -188,6 +246,8 @@ if __name__ == "__main__":
     parser.add_argument("--rank_sum_thr", type=int, default=10)
     parser.add_argument("--compute_fpn", action="store_true", help="if set, enables FPN computation and saves the FPN features to disk; otherwise, only SGM flow is computed")
     parser.add_argument("--use_gpu", action="store_true")
+    parser.add_argument("--num_workers", type=int, default=os.cpu_count(),
+                         help="processes used for the parallel CPU-bound segmentation phase")
     args = parser.parse_args()
 
     tar_size = (args.height, args.width)  # cv2.resize expects (width, height)
@@ -218,24 +278,52 @@ if __name__ == "__main__":
     total = end_idx - args.start_idx
     t_start = time.time()
 
-    for i, folder in enumerate(folder_list[args.start_idx:end_idx]):
+    # ── Phase 1: parallel segmentation (CPU-bound, no GPU involved) ────────
+    # Dispatches resize + trapped-ball segmentation for every triplet in
+    # this run's range across multiple processes at once, since this step
+    # doesn't touch the GPU and was the dominant cost per triplet. Results
+    # are collected into a dict before the GPU phase runs, so the GPU never
+    # has multiple triplets' worth of work thrown at it concurrently
+    # (avoids the VRAM contention/OOM risk that would come from also
+    # parallelizing the GPU-bound steps).
+    valid_folders = [f for f in folder_list[args.start_idx:end_idx]
+                      if os.path.isdir(os.path.join(args.input_root, f))]
+    worker_args = [(f, os.path.join(args.input_root, f), tar_size) for f in valid_folders]
+    num_workers = min(args.num_workers, len(worker_args))
+    print(f"-- Phase 1: segmenting {len(worker_args)} triplets across {num_workers} workers")
+    sys.stdout.flush()
+
+    seg_results = {}
+    with multiprocessing.Pool(processes=num_workers) as pool:
+        for folder, img0_rs, img1_rs, label_map0, label_map1, err in pool.imap(_segment_triplet_worker, worker_args):
+            if err is not None:
+                print(f"   !! segmentation FAILED on {folder}: {err}")
+            seg_results[folder] = (img0_rs, img1_rs, label_map0, label_map1, err)
+
+    print(f"-- Phase 1 done in {time.time() - t_start:.1f}s. Starting Phase 2 (GPU).")
+    sys.stdout.flush()
+
+    # ── Phase 2: sequential GPU phase, reusing Phase 1's segmentation ──────
+    for i, folder in enumerate(valid_folders):
         idx = i + args.start_idx
         triplet_in = os.path.join(args.input_root, folder)
         triplet_out = os.path.join(args.output_root, folder)
-
-        if not os.path.isdir(triplet_in):
-            continue
 
         os.makedirs(triplet_out, exist_ok=True)
 
         print(f"-- [{idx}/{end_idx - 1}] {folder}")
         sys.stdout.flush()
 
+        img0_rs, img1_rs, label_map0, label_map1, seg_err = seg_results[folder]
+        if seg_err is not None:
+            # Already logged in Phase 1 — skip, don't attempt GPU work on
+            # a triplet whose segmentation never succeeded.
+            continue
+
         try:
-            img0_bgr, img1_bgr = _load_triplet_frames(triplet_in)
-            t_start = time.time()
+            t_start_gpu = time.time()
             flow_0to1, flow_1to0, fpn_features_0, fpn_features_1 = run_sgm(
-                img0_bgr, img1_bgr,
+                None, None,  # img0_bgr/img1_bgr unused when precomputed_seg is given
                 tar_size=tar_size,
                 rank_sum_thr=args.rank_sum_thr,
                 compute_fpn=args.compute_fpn,
@@ -244,6 +332,7 @@ if __name__ == "__main__":
                 fpn=fpn,
                 toTensor=toTensor,
                 normalize=normalize,
+                precomputed_seg=(img0_rs, img1_rs, label_map0, label_map1),
             )
 
             if args.compute_fpn:
@@ -255,7 +344,7 @@ if __name__ == "__main__":
             if args.compute_fpn:
                 np.savez(os.path.join(triplet_out, "fpn_1.npz"), **fpn0_dict)
                 np.savez(os.path.join(triplet_out, "fpn_2.npz"), **fpn1_dict)
-            print(f" -- Saved outputs in {time.time() - t_start:.3f}s")
+            print(f" -- Saved outputs in {time.time() - t_start_gpu:.3f}s")
 
         except Exception as e:
             print(f"   !! FAILED on {folder}: {e}")
