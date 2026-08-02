@@ -1,8 +1,8 @@
 import numpy as np
 import cv2
 import torch
-from utils.softsplat import softsplat
-from utils.alternative_warp import ForwardWarp
+import softsplat
+from alternative_warp import ForwardWarp
 from super_pixel_pooling import superpixel_count
 from color_segmentation_util.trapped_ball import show_fill_map
 
