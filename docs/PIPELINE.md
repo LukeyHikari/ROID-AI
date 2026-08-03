@@ -41,7 +41,7 @@ dataset loaders are out of scope for this document.
 | 9. FPN RFR (fine flow) | `models/rfr/conv_gru.py`, `models/rfr/rfr.py` *(new)* | ❌ |
 | 10. ROI Motion Magnitude Map | `models/roi/roi_p2.py` *(new)* | ❌ |
 | 11. ROI Fusion | `models/roi/roi_fusion.py` *(new)* | ❌ |
-| 12. Flow temporal + spatial scaling | `models/synthesis/flow_scaling.py` *(new)* | ❌ |
+| 12. Flow temporal + spatial scaling | `models/synthesis/flow_scaling.py` | ✅ |
 | 13. Forward warping (splatting) | `utils/softsplat.py` (kernel exists, ✅) — orchestration `models/synthesis/splat_features.py` *(new)* | ⚠️ Partial |
 | 14. DCNv2 GridNet | `models/synthesis/gridnet.py` | ⚠️ Partial (structural, not yet executed — consumes p2/p3/p4) |
 | 15. Laplacian blending → final douga | `models/synthesis/laplacian.py` | ⚠️ Partial (blending primitive + FPNToRGB decoder implemented, not yet wired/executed) |
@@ -127,10 +127,10 @@ once the package exists.
 
 ### Stage 12 — Flow temporal + spatial scaling
 - **Input:** `fine_flow_0to1`, `fine_flow_1to0` (Stage 9), target time `t` (default `0.5`), FPN pyramid resolutions `[p1..p5]` shapes
-- **Process:** (a) **temporal scaling** — scale both fine flows to the target frame position `t` (linear scaling by `t` and `1-t` respectively, standard VFI convention), (b) **spatial scaling** — resize the temporally-scaled flows to match each of the FPN's hierarchical resolutions, producing one flow pair per pyramid level
-- **Output:** `scaled_flows_0to1[level]`, `scaled_flows_1to0[level]` for `level in [1..5]`
-- **Status:** ❌ Not implemented. File: `models/synthesis/flow_scaling.py`.
-- **Note:** expose `t` as a function parameter (default `0.5`) rather than hardcoding midpoint-only logic, per the dev/demo requirement — but the production call sites should always pass `t=0.5` unless explicitly overridden.
+- **Process:** (a) **temporal scaling** — `flow_0to1 *= t`, `flow_1to0 *= (1-t)` (standard VFI convention), (b) **spatial scaling** — resize to each FPN level's resolution via bilinear interpolation, with proportional magnitude adjustment per channel (x-displacement scaled by W_target/W_source, y-displacement by H_target/H_source), following AnimeInterp's `dflow` pattern
+- **Output:** `scaled_flows_0to1[level]`, `scaled_flows_1to0[level]` for `level in [1..5]` — `(1, 2, H_i, W_i)` per level
+- **Status:** ✅ Implemented. File: `models/synthesis/flow_scaling.py`. Tests: `tests/models/synthesis/test_flow_scaling.py` (14 tests, all passing).
+- **Note:** `t` is exposed as a function parameter (default `0.5`). Stateless utility functions (no `nn.Module`), per AGENTS.md convention for non-learnable stages.
 
 ### Stage 13 — Forward warping (splatting)
 - **Input:** `fpn0[level]`, `fpn1[level]` (Stage 4), `scaled_flows_0to1[level]`, `scaled_flows_1to0[level]` (Stage 12), for each pyramid level
