@@ -75,7 +75,24 @@ def normalize_sigmoid(motion_map, eps=1e-6):
 
 
 # ---------------------------------------------------------------------------
-# Unit tests (roi_p2.md §6 items 1–3)
+# 5. Two-flow pipeline entrypoint
+# ---------------------------------------------------------------------------
+
+def get_roi_motion_map(flow_0to1, flow_1to0):
+    """The Stage 10 pipeline entrypoint — this is what consumes Stage 9's output.
+    flow_0to1, flow_1to0: each (2, H, W) or (1, 2, H, W) float32.
+    Chains: compute_displacement_magnitude(flow_0to1) and (flow_1to0)
+            -> bidirectional_max_select -> normalize_sigmoid.
+    Returns (H, W) float32 in (0,1) — same shape convention as roi_p1.get_roi_texture_map,
+    so Stage 11 can fuse the two directly."""
+    mag_0to1 = compute_displacement_magnitude(flow_0to1)
+    mag_1to0 = compute_displacement_magnitude(flow_1to0)
+    combined = bidirectional_max_select(mag_0to1, mag_1to0)
+    return normalize_sigmoid(combined)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests (roi_p2.md §6)
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print("=" * 60)
@@ -157,6 +174,69 @@ if __name__ == "__main__":
         f"Expected 0.0 at (0,0) (both zero), got {combined[0, 0]}"
     print("  PASS: (0,1)=10.0 from A, (2,0)=7.5 from B, (1,1)=4.0 tie, (0,0)=0.0")
 
+    # --- Test 4: get_roi_motion_map on real .npy files (§6 items 4–5) ---
+    import os
+    import sys
+
+    npy_0to1 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "..", "..", "fine_flow_F12.npy")
+    npy_1to0 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "..", "..", "fine_flow_F21.npy")
+
+    if os.path.exists(npy_0to1) and os.path.exists(npy_1to0):
+        print("\nTest 4: get_roi_motion_map on real .npy files")
+        sys.stdout.flush()
+
+        flow_0to1 = np.load(npy_0to1)
+        flow_1to0 = np.load(npy_1to0)
+        print(f"  Loaded flow_0to1: shape={flow_0to1.shape}, dtype={flow_0to1.dtype}")
+        print(f"  Loaded flow_1to0: shape={flow_1to0.shape}, dtype={flow_1to0.dtype}")
+        sys.stdout.flush()
+
+        # Compute per-direction magnitudes and combined (pre-sigmoid)
+        mag_fwd = compute_displacement_magnitude(flow_0to1)
+        mag_bwd = compute_displacement_magnitude(flow_1to0)
+        combined_raw = bidirectional_max_select(mag_fwd, mag_bwd)
+        print(f"  Pre-sigmoid combined magnitude:")
+        print(f"    min  = {combined_raw.min():.4f}")
+        print(f"    max  = {combined_raw.max():.4f}")
+        print(f"    mean = {combined_raw.mean():.4f}")
+        sys.stdout.flush()
+
+        # Run the full pipeline
+        roi_map = get_roi_motion_map(flow_0to1, flow_1to0)
+
+        # Shape check — must be exactly (H, W), not (1,H,W) or (1,1,H,W)
+        expected_H = flow_0to1.shape[-2]
+        expected_W = flow_0to1.shape[-1]
+        assert roi_map.shape == (expected_H, expected_W), \
+            f"Expected shape ({expected_H}, {expected_W}), got {roi_map.shape}"
+        assert roi_map.ndim == 2, \
+            f"Expected 2-D output (H,W), got {roi_map.ndim}-D: {roi_map.shape}"
+
+        # Dtype check
+        assert roi_map.dtype == np.float32, \
+            f"Expected float32, got {roi_map.dtype}"
+
+        # Range check — values strictly within (0, 1)
+        assert roi_map.min() > 0.0, \
+            f"Expected all values > 0, got min={roi_map.min()}"
+        assert roi_map.max() < 1.0, \
+            f"Expected all values < 1, got max={roi_map.max()}"
+
+        print(f"  Output roi_motion_map:")
+        print(f"    shape = {roi_map.shape}")
+        print(f"    dtype = {roi_map.dtype}")
+        print(f"    min   = {roi_map.min():.6f}")
+        print(f"    max   = {roi_map.max():.6f}")
+        print(f"    mean  = {roi_map.mean():.6f}")
+        print("  PASS: shape (H,W), float32, values in (0,1)")
+        sys.stdout.flush()
+    else:
+        print("\nTest 4: SKIPPED — .npy files not found")
+        print(f"  Looked for: {npy_0to1}")
+        print(f"           : {npy_1to0}")
+
     print("\n" + "=" * 60)
-    print("All Batch 1–2 tests passed.")
+    print("All Batch 1–4 tests passed.")
     print("=" * 60)
