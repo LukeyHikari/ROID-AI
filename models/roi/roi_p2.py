@@ -58,6 +58,23 @@ def bidirectional_max_select(magnitude_0to1, magnitude_1to0):
 
 
 # ---------------------------------------------------------------------------
+# 4. Sigmoid normalization
+# ---------------------------------------------------------------------------
+
+def normalize_sigmoid(motion_map, eps=1e-6):
+    """(H, W) float32 in, (H, W) float32 in (0,1) out. Z-score then sigmoid."""
+    # TODO(tunable): using z-score normalization for consistency with roi_p1.py's texture map.
+    # Revisit this — motion magnitude (unlike Gabor energy) has real physical meaning (pixels of
+    # displacement), so a fixed scale/bias (e.g. normalize by a max-displacement constant tied to
+    # frame resolution) may be more appropriate than per-frame-pair z-scoring. Flagged for a
+    # later decision once real motion-map output has been visually/quantitatively evaluated.
+    mean = motion_map.mean()
+    std = motion_map.std() + eps
+    z = (motion_map - mean) / std
+    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
 # Unit tests (roi_p2.md §6 items 1–3)
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
