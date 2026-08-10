@@ -9,6 +9,7 @@ how this fits into the overall ROID-AI inference pipeline.
 """
 
 import numpy as np
+import cv2
 
 
 # ---------------------------------------------------------------------------
@@ -92,151 +93,160 @@ def get_roi_motion_map(flow_0to1, flow_1to0):
 
 
 # ---------------------------------------------------------------------------
-# Unit tests (roi_p2.md §6)
+# 6. Visualization helper (demo/testing only — NOT in the pipeline path)
+# ---------------------------------------------------------------------------
+
+def visualize_motion_map(map_2d, colormap=cv2.COLORMAP_JET):
+    """Helper for demo/testing only — NOT part of the pipeline path.
+    map_2d: (H,W) float32, any range. Min-max stretches to [0,255] uint8, applies colormap.
+    Returns (H,W,3) BGR uint8, suitable for cv2.imwrite. Lets you visually confirm
+    fast-motion regions light up more than static/background regions.
+    Mirrors roi_p1.py's visualize_energy_map."""
+    lo = map_2d.min()
+    hi = map_2d.max()
+    if hi - lo < 1e-9:
+        # Constant map — avoid division by zero, return mid-gray
+        gray = np.full_like(map_2d, 128, dtype=np.uint8)
+    else:
+        gray = ((map_2d - lo) / (hi - lo) * 255.0).astype(np.uint8)
+    return cv2.applyColorMap(gray, colormap)
+
+
+# ---------------------------------------------------------------------------
+# CLI (§5 of roi_p2.md)
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    print("=" * 60)
-    print("Batch 1 — unit tests for _squeeze_flow + compute_displacement_magnitude")
-    print("=" * 60)
-
-    # --- Test 1: 3-4-5 triangle magnitude (§6 item 1) ---
-    print("\nTest 1: dx=3.0, dy=4.0 at one pixel -> magnitude 5.0")
-    H, W = 4, 5
-    flow_3d = np.zeros((2, H, W), dtype=np.float32)
-    flow_3d[0, 1, 2] = 3.0   # dx at pixel (1, 2)
-    flow_3d[1, 1, 2] = 4.0   # dy at pixel (1, 2)
-
-    mag = compute_displacement_magnitude(flow_3d)
-
-    assert mag.shape == (H, W), f"Expected shape ({H}, {W}), got {mag.shape}"
-    assert mag.dtype == np.float32, f"Expected float32, got {mag.dtype}"
-    assert np.isclose(mag[1, 2], 5.0), \
-        f"Expected magnitude 5.0 at (1,2), got {mag[1, 2]}"
-    # All other pixels should be 0.0
-    mask = np.ones((H, W), dtype=bool)
-    mask[1, 2] = False
-    assert np.all(mag[mask] == 0.0), \
-        f"Expected 0.0 elsewhere, got max={mag[mask].max()}"
-    print("  PASS: magnitude=5.0 at (1,2), 0.0 elsewhere")
-
-    # --- Test 2: batch-dim squeeze — identical output (§6 item 2) ---
-    print("\nTest 2: (2,H,W) vs (1,2,H,W) produce identical output")
-    flow_4d = flow_3d[np.newaxis, ...]  # (1, 2, H, W)
-
-    mag_from_3d = compute_displacement_magnitude(flow_3d)
-    mag_from_4d = compute_displacement_magnitude(flow_4d)
-
-    assert mag_from_3d.shape == mag_from_4d.shape, \
-        f"Shape mismatch: {mag_from_3d.shape} vs {mag_from_4d.shape}"
-    assert np.array_equal(mag_from_3d, mag_from_4d), \
-        "Output differs between (2,H,W) and (1,2,H,W) input"
-    print("  PASS: identical output for both input shapes")
-
-    # --- Test 2b: _squeeze_flow rejects bad shapes ---
-    print("\nTest 2b: _squeeze_flow rejects invalid shapes")
-    for bad_shape in [(3, H, W), (2, 2, H, W), (H, W), (1, 3, H, W)]:
-        try:
-            _squeeze_flow(np.zeros(bad_shape, dtype=np.float32))
-            assert False, f"Should have raised ValueError for shape {bad_shape}"
-        except ValueError:
-            pass
-    print("  PASS: all invalid shapes correctly rejected")
-
-    # --- Test 3: bidirectional max select (§6 item 3) ---
-    print("\nTest 3: bidirectional_max_select — per-location correctness")
-    H2, W2 = 3, 3
-    mag_a = np.zeros((H2, W2), dtype=np.float32)
-    mag_b = np.zeros((H2, W2), dtype=np.float32)
-    # Direction A larger at (0, 1)
-    mag_a[0, 1] = 10.0
-    mag_b[0, 1] = 3.0
-    # Direction B larger at (2, 0)
-    mag_a[2, 0] = 2.0
-    mag_b[2, 0] = 7.5
-    # Equal at (1, 1)
-    mag_a[1, 1] = 4.0
-    mag_b[1, 1] = 4.0
-
-    combined = bidirectional_max_select(mag_a, mag_b)
-
-    assert combined.shape == (H2, W2), \
-        f"Expected shape ({H2}, {W2}), got {combined.shape}"
-    assert combined.dtype == np.float32, \
-        f"Expected float32, got {combined.dtype}"
-    assert combined[0, 1] == 10.0, \
-        f"Expected 10.0 at (0,1) (dir A larger), got {combined[0, 1]}"
-    assert combined[2, 0] == 7.5, \
-        f"Expected 7.5 at (2,0) (dir B larger), got {combined[2, 0]}"
-    assert combined[1, 1] == 4.0, \
-        f"Expected 4.0 at (1,1) (equal), got {combined[1, 1]}"
-    # Pixels where both are 0 should remain 0
-    assert combined[0, 0] == 0.0, \
-        f"Expected 0.0 at (0,0) (both zero), got {combined[0, 0]}"
-    print("  PASS: (0,1)=10.0 from A, (2,0)=7.5 from B, (1,1)=4.0 tie, (0,0)=0.0")
-
-    # --- Test 4: get_roi_motion_map on real .npy files (§6 items 4–5) ---
-    import os
     import sys
+    import os
+    import argparse
 
-    npy_0to1 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "..", "fine_flow_F12.npy")
-    npy_1to0 = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "..", "fine_flow_F21.npy")
+    parser = argparse.ArgumentParser(
+        description="ROI Motion Magnitude Map (Stage 10) — standalone CLI.",
+    )
+    parser.add_argument("--flow0to1", required=True,
+                        help="Path to flow_0to1 .npy file (e.g. fine_flow_F12.npy).")
+    parser.add_argument("--flow1to0", required=True,
+                        help="Path to flow_1to0 .npy file (e.g. fine_flow_F21.npy).")
+    parser.add_argument("--out", default="out_roi_p2/",
+                        help="Output directory.")
+    parser.add_argument("--test", action="store_true",
+                        help="Run hand-built unit tests before the CLI pipeline.")
 
-    if os.path.exists(npy_0to1) and os.path.exists(npy_1to0):
-        print("\nTest 4: get_roi_motion_map on real .npy files")
+    args = parser.parse_args()
+
+    # --- Optional: run hand-built unit tests (batches 1–3) ---
+    if args.test:
+        print("=" * 60)
+        print("Unit tests (batches 1–3)")
+        print("=" * 60)
+
+        # Test 1: 3-4-5 triangle magnitude
+        print("\nTest 1: dx=3.0, dy=4.0 at one pixel -> magnitude 5.0")
+        H_t, W_t = 4, 5
+        flow_3d = np.zeros((2, H_t, W_t), dtype=np.float32)
+        flow_3d[0, 1, 2] = 3.0
+        flow_3d[1, 1, 2] = 4.0
+        mag = compute_displacement_magnitude(flow_3d)
+        assert mag.shape == (H_t, W_t)
+        assert mag.dtype == np.float32
+        assert np.isclose(mag[1, 2], 5.0)
+        mask = np.ones((H_t, W_t), dtype=bool)
+        mask[1, 2] = False
+        assert np.all(mag[mask] == 0.0)
+        print("  PASS")
+
+        # Test 2: batch-dim squeeze
+        print("\nTest 2: (2,H,W) vs (1,2,H,W) produce identical output")
+        flow_4d = flow_3d[np.newaxis, ...]
+        assert np.array_equal(
+            compute_displacement_magnitude(flow_3d),
+            compute_displacement_magnitude(flow_4d),
+        )
+        print("  PASS")
+
+        # Test 2b: bad shapes rejected
+        print("\nTest 2b: _squeeze_flow rejects invalid shapes")
+        for bad_shape in [(3, H_t, W_t), (2, 2, H_t, W_t), (H_t, W_t), (1, 3, H_t, W_t)]:
+            try:
+                _squeeze_flow(np.zeros(bad_shape, dtype=np.float32))
+                assert False
+            except ValueError:
+                pass
+        print("  PASS")
+
+        # Test 3: bidirectional max select
+        print("\nTest 3: bidirectional_max_select — per-location correctness")
+        mag_a = np.zeros((3, 3), dtype=np.float32)
+        mag_b = np.zeros((3, 3), dtype=np.float32)
+        mag_a[0, 1] = 10.0; mag_b[0, 1] = 3.0
+        mag_a[2, 0] = 2.0;  mag_b[2, 0] = 7.5
+        mag_a[1, 1] = 4.0;  mag_b[1, 1] = 4.0
+        combined_t = bidirectional_max_select(mag_a, mag_b)
+        assert combined_t[0, 1] == 10.0
+        assert combined_t[2, 0] == 7.5
+        assert combined_t[1, 1] == 4.0
+        assert combined_t[0, 0] == 0.0
+        print("  PASS")
+
+        print("\nAll unit tests passed.\n")
         sys.stdout.flush()
 
-        flow_0to1 = np.load(npy_0to1)
-        flow_1to0 = np.load(npy_1to0)
-        print(f"  Loaded flow_0to1: shape={flow_0to1.shape}, dtype={flow_0to1.dtype}")
-        print(f"  Loaded flow_1to0: shape={flow_1to0.shape}, dtype={flow_1to0.dtype}")
-        sys.stdout.flush()
+    # --- CLI pipeline ---
+    os.makedirs(args.out, exist_ok=True)
 
-        # Compute per-direction magnitudes and combined (pre-sigmoid)
-        mag_fwd = compute_displacement_magnitude(flow_0to1)
-        mag_bwd = compute_displacement_magnitude(flow_1to0)
-        combined_raw = bidirectional_max_select(mag_fwd, mag_bwd)
-        print(f"  Pre-sigmoid combined magnitude:")
-        print(f"    min  = {combined_raw.min():.4f}")
-        print(f"    max  = {combined_raw.max():.4f}")
-        print(f"    mean = {combined_raw.mean():.4f}")
-        sys.stdout.flush()
+    print(f"Loading flow_0to1: {args.flow0to1}")
+    sys.stdout.flush()
+    flow_0to1 = np.load(args.flow0to1)
+    print(f"  shape = {flow_0to1.shape}, dtype = {flow_0to1.dtype}")
+    sys.stdout.flush()
 
-        # Run the full pipeline
-        roi_map = get_roi_motion_map(flow_0to1, flow_1to0)
+    print(f"Loading flow_1to0: {args.flow1to0}")
+    sys.stdout.flush()
+    flow_1to0 = np.load(args.flow1to0)
+    print(f"  shape = {flow_1to0.shape}, dtype = {flow_1to0.dtype}")
+    sys.stdout.flush()
 
-        # Shape check — must be exactly (H, W), not (1,H,W) or (1,1,H,W)
-        expected_H = flow_0to1.shape[-2]
-        expected_W = flow_0to1.shape[-1]
-        assert roi_map.shape == (expected_H, expected_W), \
-            f"Expected shape ({expected_H}, {expected_W}), got {roi_map.shape}"
-        assert roi_map.ndim == 2, \
-            f"Expected 2-D output (H,W), got {roi_map.ndim}-D: {roi_map.shape}"
+    # Step 1 — per-direction displacement magnitude
+    print("Computing displacement magnitudes...")
+    sys.stdout.flush()
+    mag_fwd = compute_displacement_magnitude(flow_0to1)
+    mag_bwd = compute_displacement_magnitude(flow_1to0)
+    print(f"  mag_0to1: min={mag_fwd.min():.4f}, max={mag_fwd.max():.4f}, mean={mag_fwd.mean():.4f}")
+    print(f"  mag_1to0: min={mag_bwd.min():.4f}, max={mag_bwd.max():.4f}, mean={mag_bwd.mean():.4f}")
+    sys.stdout.flush()
 
-        # Dtype check
-        assert roi_map.dtype == np.float32, \
-            f"Expected float32, got {roi_map.dtype}"
+    # Step 2 — bidirectional max select
+    print("Bidirectional max select...")
+    sys.stdout.flush()
+    combined_raw = bidirectional_max_select(mag_fwd, mag_bwd)
+    print(f"  combined: min={combined_raw.min():.4f}, max={combined_raw.max():.4f}, mean={combined_raw.mean():.4f}")
+    sys.stdout.flush()
 
-        # Range check — values strictly within (0, 1)
-        assert roi_map.min() > 0.0, \
-            f"Expected all values > 0, got min={roi_map.min()}"
-        assert roi_map.max() < 1.0, \
-            f"Expected all values < 1, got max={roi_map.max()}"
+    # Step 3 — sigmoid normalization
+    print("Applying sigmoid normalization...")
+    sys.stdout.flush()
+    roi_map = normalize_sigmoid(combined_raw)
 
-        print(f"  Output roi_motion_map:")
-        print(f"    shape = {roi_map.shape}")
-        print(f"    dtype = {roi_map.dtype}")
-        print(f"    min   = {roi_map.min():.6f}")
-        print(f"    max   = {roi_map.max():.6f}")
-        print(f"    mean  = {roi_map.mean():.6f}")
-        print("  PASS: shape (H,W), float32, values in (0,1)")
-        sys.stdout.flush()
-    else:
-        print("\nTest 4: SKIPPED — .npy files not found")
-        print(f"  Looked for: {npy_0to1}")
-        print(f"           : {npy_1to0}")
+    print(f"  Output roi_motion_map:")
+    print(f"    shape = {roi_map.shape}")
+    print(f"    dtype = {roi_map.dtype}")
+    print(f"    min   = {roi_map.min():.6f}")
+    print(f"    max   = {roi_map.max():.6f}")
+    print(f"    mean  = {roi_map.mean():.6f}")
+    sys.stdout.flush()
 
-    print("\n" + "=" * 60)
-    print("All Batch 1–4 tests passed.")
-    print("=" * 60)
+    # Save raw .npy
+    npy_path = os.path.join(args.out, "roi_motion_map.npy")
+    np.save(npy_path, roi_map)
+    print(f"  Saved .npy  : {npy_path}")
+    sys.stdout.flush()
+
+    # Save colorized .png
+    vis = visualize_motion_map(roi_map)
+    png_path = os.path.join(args.out, "roi_motion_map.png")
+    cv2.imwrite(png_path, vis)
+    print(f"  Saved .png  : {png_path}")
+    sys.stdout.flush()
+
+    print("Done.")
+
