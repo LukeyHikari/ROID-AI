@@ -47,7 +47,18 @@ def compute_displacement_magnitude(flow):
 
 
 # ---------------------------------------------------------------------------
-# Batch 1 unit tests (roi_p2.md §6 items 1–2)
+# 3. Bidirectional max selection
+# ---------------------------------------------------------------------------
+
+def bidirectional_max_select(magnitude_0to1, magnitude_1to0):
+    """Both args: (H, W) float32 magnitude maps (already computed, not raw flow).
+    Returns (H, W) float32 = np.maximum(magnitude_0to1, magnitude_1to0).
+    Pure math, no I/O — easy to unit test with small hand-built arrays."""
+    return np.maximum(magnitude_0to1, magnitude_1to0)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests (roi_p2.md §6 items 1–3)
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print("=" * 60)
@@ -97,6 +108,38 @@ if __name__ == "__main__":
             pass
     print("  PASS: all invalid shapes correctly rejected")
 
+    # --- Test 3: bidirectional max select (§6 item 3) ---
+    print("\nTest 3: bidirectional_max_select — per-location correctness")
+    H2, W2 = 3, 3
+    mag_a = np.zeros((H2, W2), dtype=np.float32)
+    mag_b = np.zeros((H2, W2), dtype=np.float32)
+    # Direction A larger at (0, 1)
+    mag_a[0, 1] = 10.0
+    mag_b[0, 1] = 3.0
+    # Direction B larger at (2, 0)
+    mag_a[2, 0] = 2.0
+    mag_b[2, 0] = 7.5
+    # Equal at (1, 1)
+    mag_a[1, 1] = 4.0
+    mag_b[1, 1] = 4.0
+
+    combined = bidirectional_max_select(mag_a, mag_b)
+
+    assert combined.shape == (H2, W2), \
+        f"Expected shape ({H2}, {W2}), got {combined.shape}"
+    assert combined.dtype == np.float32, \
+        f"Expected float32, got {combined.dtype}"
+    assert combined[0, 1] == 10.0, \
+        f"Expected 10.0 at (0,1) (dir A larger), got {combined[0, 1]}"
+    assert combined[2, 0] == 7.5, \
+        f"Expected 7.5 at (2,0) (dir B larger), got {combined[2, 0]}"
+    assert combined[1, 1] == 4.0, \
+        f"Expected 4.0 at (1,1) (equal), got {combined[1, 1]}"
+    # Pixels where both are 0 should remain 0
+    assert combined[0, 0] == 0.0, \
+        f"Expected 0.0 at (0,0) (both zero), got {combined[0, 0]}"
+    print("  PASS: (0,1)=10.0 from A, (2,0)=7.5 from B, (1,1)=4.0 tie, (0,0)=0.0")
+
     print("\n" + "=" * 60)
-    print("All Batch 1 tests passed.")
+    print("All Batch 1–2 tests passed.")
     print("=" * 60)
