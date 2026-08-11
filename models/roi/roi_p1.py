@@ -312,7 +312,7 @@ if __name__ == "__main__":
     sp_single.add_argument("image_path", help="Path to input image.")
     sp_single.add_argument("--width", type=int, default=1280)
     sp_single.add_argument("--height", type=int, default=720)
-    sp_single.add_argument("--out", default="out_roi_p1/",
+    sp_single.add_argument("--out", default="out_roi/",
                            help="Output directory.")
 
     # -- pair mode --
@@ -324,7 +324,7 @@ if __name__ == "__main__":
     sp_pair.add_argument("frame1_path", help="Path to frame 1.")
     sp_pair.add_argument("--width", type=int, default=1280)
     sp_pair.add_argument("--height", type=int, default=720)
-    sp_pair.add_argument("--out", default="out_roi_p1/",
+    sp_pair.add_argument("--out", default="out_roi/",
                          help="Output directory.")
 
     args = parser.parse_args()
