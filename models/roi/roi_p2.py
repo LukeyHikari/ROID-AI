@@ -127,7 +127,7 @@ if __name__ == "__main__":
                         help="Path to flow_0to1 .npy file (e.g. fine_flow_F12.npy).")
     parser.add_argument("--flow1to0", required=True,
                         help="Path to flow_1to0 .npy file (e.g. fine_flow_F21.npy).")
-    parser.add_argument("--out", default="out_roi_p2/",
+    parser.add_argument("--out", default="out_roi/",
                         help="Output directory.")
     parser.add_argument("--test", action="store_true",
                         help="Run hand-built unit tests before the CLI pipeline.")
