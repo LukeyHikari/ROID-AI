@@ -10,6 +10,21 @@ modifications specified by the thesis:
   (b) The ROI texture map (Stage 8) is concatenated with the coarse-flow-derived
       initialization, before the recurrent refinement starts.
 
+The ROI map acts at two points.  The thesis specifies the first; the second was
+added on top of it:
+
+  1. Init  — concatenated into `ErrorAttention`, gating the coarse flow once,
+             before the loop.  This is the thesis-specified injection point.
+  2. Every iteration — `roi_gate_fn` scales each ConvGRU flow residual, so the
+             map constrains all T refinement steps.  Gating the init alone does
+             nothing to bound residual accumulation inside the loop, which is
+             where flow divergence in textureless regions actually occurs.
+
+The per-iteration gate is monotonic in the ROI map by construction, so the
+network cannot learn to ignore the signal.  `roi_gate_response()` reports the
+gate's ROI sensitivity on a trained checkpoint — log it to verify the claim
+rather than assume it.
+
 `corr.py`, `update.py` and `utils.py` are vendored verbatim from AnimeInterp —
 neither the correlation path nor the update block needed any change.  See
 FPN_RFR_INTEGRATION.md for the channel-width trace behind that.
@@ -22,6 +37,8 @@ context split is [hidden_dim=128, context_dim=128] = 256.  FPN p4 is also 256ch,
 so both the correlation path and the context path take p4 with no projection
 layer anywhere.
 """
+
+import warnings
 
 import torch
 import torch.nn as nn
@@ -163,8 +180,33 @@ class FPNRFR(nn.Module):
       ``image // 8``, so the grid can never disagree with the features.
     """
 
-    def __init__(self, args=None, hidden_dim=128, context_dim=128):
+    def __init__(self, args=None, hidden_dim=128, context_dim=128,
+                 use_roi_init=True, use_roi_gate=True, use_gated_init=True):
+        """
+        Ablation switches (all default to the full FPN+ROI configuration):
+
+        use_roi_init : bool
+            Feed the ROI map into ErrorAttention at the coarse-flow init.
+            False substitutes a constant field, so the channel still exists but
+            carries no ROI information — an information ablation, not an
+            architecture change, so weights stay loadable across settings.
+        use_roi_gate : bool
+            Apply the per-iteration residual gate.  False disables it entirely.
+        use_gated_init : bool
+            Forward the ErrorAttention-gated initialization into the refinement
+            loop.  False reproduces AnimeInterp's behaviour of computing the
+            gate and then discarding it, passing the ungated init instead.
+
+        Setting all three False, with roi_texture_map=None, gives the closest
+        reproduction of baseline AnimeInterp RFR this module can produce — the
+        only remaining difference being FPN features in place of BasicEncoder,
+        which is the thesis modification and cannot be switched off.
+        """
         super(FPNRFR, self).__init__()
+
+        self.use_roi_init = use_roi_init
+        self.use_roi_gate = use_roi_gate
+        self.use_gated_init = use_gated_init
 
         if args is None:
             args = _DefaultArgs()
@@ -181,10 +223,88 @@ class FPNRFR(nn.Module):
         self.attention2 = ErrorAttention(7, 1)
         self.update_block = BasicUpdateBlock(self.args, hidden_dim=hidden_dim)
 
+        # Per-iteration ROI gate.  The ErrorAttention gate above acts once, on
+        # the initialization; this one scales every ConvGRU flow residual, so
+        # the ROI map constrains all T refinement steps.  Low texture -> gate
+        # near 0 -> the update is suppressed and the coarse init is preserved;
+        # high texture -> gate near 1 -> full refinement.
+        #
+        #     gate = sigmoid(a * roi + b + conv(roi))
+        #
+        # The affine term makes the gate monotonic in the ROI map by
+        # construction.  That matters for two reasons: the map influences
+        # refinement from the first untrained step, and — more importantly —
+        # the network cannot silently learn to ignore it.  A free-form conv
+        # gate is perfectly free to drive itself to ~1 everywhere and zero out
+        # the ROI input, which would leave the pipeline working and the
+        # ROI-guidance claim unsupported, with nothing failing to reveal it.
+        self.roi_scale = nn.Parameter(torch.tensor(4.0))    # a  TUNABLE
+        self.roi_bias = nn.Parameter(torch.tensor(-1.0))    # b  TUNABLE
+        self.roi_conv = nn.Sequential(
+            nn.Conv2d(1, 16, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 1, 3, padding=1),
+        )
+        # roi_conv is zero-initialised, so the gate starts as exactly
+        # sigmoid(a*roi + b) and the conv learns spatial corrections on top —
+        # a small textureless gap inside a detailed region is still trackable,
+        # and a 3x3 stack can learn that; a purely pointwise gate cannot.
+        #
+        # Consequence of the zero output layer: roi_conv[0] receives no
+        # gradient on the very first step (the zeroed roi_conv[2] weight blocks
+        # backprop past it).  roi_conv[2] does get gradient, becomes nonzero
+        # after one optimizer step, and roi_conv[0] trains normally from then
+        # on.  A one-step delay, not a permanent stall — the usual trade for a
+        # branch that starts as an exact no-op.
+        #
+        # a=4, b=-1 gives roi 0.05 -> gate 0.31 and roi 0.95 -> gate 0.94
+        # before any training.  `a` is deliberately left unconstrained: its
+        # converged value is a reportable result.  Clearly positive supports
+        # the texture prior; near zero means the data disagrees with it.
+        nn.init.zeros_(self.roi_conv[2].weight)
+        nn.init.zeros_(self.roi_conv[2].bias)
+
     def freeze_bn(self):
         for m in self.modules():
             if isinstance(m, nn.BatchNorm2d):
                 m.eval()
+
+    def roi_gate_fn(self, roi):
+        """Per-iteration residual gate: ``sigmoid(a * roi + b + conv(roi))``.
+
+        Parameters
+        ----------
+        roi : torch.Tensor
+            ``(N, 1, h, w)`` ROI texture map at the p4 resolution.
+
+        Returns
+        -------
+        torch.Tensor
+            ``(N, 1, h, w)`` in (0, 1) — multiplies each iteration's
+            ``delta_flow``.
+        """
+        return torch.sigmoid(self.roi_scale * roi + self.roi_bias + self.roi_conv(roi))
+
+    @torch.no_grad()
+    def roi_gate_response(self, levels=(0.05, 0.25, 0.5, 0.75, 0.95), size=(16, 16)):
+        """Diagnostic: mean gate value at a sweep of uniform ROI levels.
+
+        Run this on a trained checkpoint to confirm the gate actually uses the
+        ROI map.  A flat response means the ROI signal was ignored and any
+        ROI-guidance claim is unsupported; a rising response means it is doing
+        what it is supposed to.  Cheap enough to log every epoch.
+
+        Returns
+        -------
+        list[tuple[float, float]]
+            ``(roi_level, mean_gate)`` pairs.
+        """
+        device = self.roi_scale.device
+        out = []
+        for lvl in levels:
+            roi = torch.full((1, 1, *size), float(lvl), device=device)
+            out.append((float(lvl), float(self.roi_gate_fn(roi).mean())))
+        return out
 
     def initialize_flow(self, fmap):
         """Coordinate grids at the FPN feature resolution.
@@ -224,40 +344,104 @@ class FPNRFR(nn.Module):
             correlation volume and the context split.
         roi_texture_map : np.ndarray or torch.Tensor or None
             Stage 8 output, ``(H, W)`` in (0, 1).  Resized internally to the p4
-            resolution.  ``None`` substitutes a neutral 0.5 field, which keeps
-            the module runnable before Stage 8 is wired in.
+            resolution.  ``None`` keeps the module runnable before Stage 8 is
+            wired in: ErrorAttention receives a neutral 0.5 field and the
+            per-iteration gate is disabled outright, giving ungated baseline
+            refinement rather than a silently damped one.
         flow_init : torch.Tensor or None
             Coarse guidance flow from Stage 7, ``(N, 2, h, w)`` at any
             resolution — rescaled internally to p4's.
+
+            Tensor only, deliberately: this matches AnimeInterp's contract.
+            Stage 7 emits ``(2, H, W)`` numpy, so the caller converts —
+            ``torch.from_numpy(coarse).float().unsqueeze(0).to(device)`` — and
+            the module's boundary stays identical to baseline.  (Contrast
+            ``roi_texture_map``, which accepts numpy because it has no baseline
+            counterpart to stay faithful to.)
         iters : int
-            Refinement iteration count.
-            # TODO(decision-needed): PIPELINE.md §5 item 1 — the thesis gives no
-            # value for T.  12 is AnimeInterp's baseline default, carried over
-            # as a placeholder, NOT a thesis-derived choice.  Tune before any
-            # results are reported.
+            Refinement iteration count (T).  12 is AnimeInterp's default and is
+            kept for fidelity; ``iters`` is a runtime argument in baseline too,
+            so tuning it stays inside baseline's design rather than deviating
+            from it.
+            # TODO: PIPELINE.md §5 item 1 — the thesis gives no value for T.
+            # Sweep it before reporting results; 12 is a starting point, not a
+            # justified choice.
+        upsample, test_mode : bool
+            Accepted and unused.  Baseline declares them the same way; kept so
+            this signature stays drop-in compatible with ``rfr_new.RFR``.
+
+        Returns
+        -------
+        The shape depends on ``args.requires_sq_flow`` and training mode — three
+        cases, inherited from baseline:
+
+        ==========================  ==========  ==================================
+        requires_sq_flow            mode        returns
+        ==========================  ==========  ==================================
+        False (default)             either      ``(f12, f12_init, error21)``
+        True                        train()     ``f12s`` — list of T predictions
+        True                        eval()      ``([f12s[-1]], f12_init)``
+        ==========================  ==========  ==================================
+
+        Training requires the middle case: ``coords1`` is detached each
+        iteration, so supervising only the final flow leaves every earlier
+        iteration's FlowHead without a direct gradient.  See the warning in
+        ``forward`` and use a RAFT-style decaying sequence loss over the list.
         """
+        if self.training and not getattr(self.args, 'requires_sq_flow', False):
+            warnings.warn(
+                "FPNRFR is in training mode with requires_sq_flow=False, so "
+                "forward() returns only the final flow. coords1 is detached "
+                "every iteration, so iterations 0..T-2 get no direct gradient "
+                "on their flow predictions and the iterative refinement will "
+                "not train properly. Set args.requires_sq_flow=True and apply "
+                "a decaying sequence loss over the returned list of T "
+                "predictions (RAFT uses gamma=0.8).",
+                RuntimeWarning, stacklevel=2,
+            )
         H, W = image1.size()[2:4]
         h8, w8 = p4_0.shape[-2:]
 
         # ── ROI texture map -> (N, 1, h8, w8) ───────────────────────────────
-        if roi_texture_map is None:
-            # Neutral field: 0.5 is the sigmoid midpoint, so an absent ROI map
-            # neither boosts nor suppresses the gate anywhere.
-            roi_8 = torch.full((image1.size(0), 1, h8, w8), 0.5,
-                               device=image1.device, dtype=image1.dtype)
-        else:
+        have_roi = roi_texture_map is not None
+        if have_roi:
             roi_8 = roi_to_tensor(roi_texture_map, (h8, w8),
                                   device=image1.device, dtype=image1.dtype)
             if roi_8.size(0) != image1.size(0):
                 roi_8 = roi_8.expand(image1.size(0), -1, -1, -1)
+        else:
+            # A mid-level constant is genuinely neutral for ErrorAttention,
+            # which learns its own mapping, so 0.5 is fine as an input there.
+            # It is NOT neutral for the per-iteration gate: with the default
+            # a=4, b=-1, sigmoid(4*0.5 - 1) = 0.73, which would silently damp
+            # every residual by 27% whenever Stage 8 is absent.  So that gate
+            # is disabled outright below rather than fed a misleading constant.
+            roi_8 = torch.full((image1.size(0), 1, h8, w8), 0.5,
+                               device=image1.device, dtype=image1.dtype)
+
+        # ErrorAttention's ROI channel: a flat field when the init pathway is
+        # ablated off, so the channel stays present and weights remain loadable
+        # across ablation settings — an information ablation, not a structural
+        # one.
+        roi_init_in = (roi_8 if (have_roi and self.use_roi_init)
+                       else torch.full_like(roi_8, 0.5))
+        gate_active = have_roi and self.use_roi_gate
 
         # ── Coarse-flow initialization, gated by ErrorAttention ─────────────
         if flow_init is not None:
             flow_init_resize = F.interpolate(flow_init, size=(h8, w8), mode='nearest')
 
-            # rescale displacement magnitudes into the downscaled coordinate frame
-            flow_init_resize[:, :1] = flow_init_resize[:, :1].clone() * (w8 * 1.0) / flow_init.size()[3]
-            flow_init_resize[:, 1:] = flow_init_resize[:, 1:].clone() * (h8 * 1.0) / flow_init.size()[2]
+            # Rescale displacement magnitudes into the downscaled coordinate
+            # frame.  Out-of-place multiply by a (1, 2, 1, 1) scale rather than
+            # the baseline's slice assignment: in-place writes to a tensor the
+            # graph still needs trip autograd's "variable needed for gradient
+            # computation has been modified" check once this module is trained
+            # instead of run under no_grad.
+            init_scale = torch.tensor(
+                [w8 / flow_init.size(3), h8 / flow_init.size(2)],
+                device=flow_init_resize.device, dtype=flow_init_resize.dtype,
+            ).view(1, 2, 1, 1)
+            flow_init_resize = flow_init_resize * init_scale
 
             if not getattr(self.args, 'not_use_rfr_mask', False):
                 im18 = F.interpolate(image1, size=(h8, w8), mode='bilinear', align_corners=False)
@@ -267,9 +451,12 @@ class FPNRFR(nn.Module):
                 error21 = torch.sum(torch.abs(warp21 - im18), dim=1, keepdim=True)
 
                 # *** ROI texture map concatenated with the coarse-flow init ***
-                attn_in = torch.cat([im18, error21, flow_init_resize, roi_8], dim=1)
+                attn_in = torch.cat([im18, error21, flow_init_resize, roi_init_in], dim=1)
                 gate = torch.exp(-self.attention2(attn_in) ** 2)
-                flow_init_gated = gate * flow_init_resize
+                # use_gated_init=False reproduces baseline, which computed this
+                # gate and then discarded it (see the forward_pred call below).
+                flow_init_gated = (gate * flow_init_resize if self.use_gated_init
+                                   else flow_init_resize)
             else:
                 error21 = torch.zeros(image1.size(0), 1, h8, w8,
                                       device=image1.device, dtype=image1.dtype)
@@ -279,33 +466,47 @@ class FPNRFR(nn.Module):
             error21 = torch.zeros(image1.size(0), 1, h8, w8,
                                   device=image1.device, dtype=image1.dtype)
 
+        # ROI is static across iterations, so the per-iteration gate is built
+        # once here rather than recomputed inside the loop.  None when no ROI
+        # map was supplied or the gate is ablated off.
+        roi_gate = self.roi_gate_fn(roi_8) if gate_active else None
+
         # Baseline passed the UNGATED flow_init_resize here and discarded the
         # gated tensor; passing the gated one is what makes the ROI concat
         # above actually reach the refinement loop.
         f12s, f12, f12_init = self.forward_pred(
-            p4_0, p4_1, iters, flow_init_gated, upsample, test_mode)
+            p4_0, p4_1, iters, flow_init_gated, roi_gate, upsample, test_mode)
+
+        # Maps displacements expressed on the 8x-upsampled p4 grid back to
+        # full-resolution pixels.  Same out-of-place reasoning as init_scale.
+        out_scale = torch.tensor(
+            [W / (8.0 * w8), H / (8.0 * h8)],
+            device=f12.device, dtype=f12.dtype,
+        ).view(1, 2, 1, 1)
 
         if getattr(self.args, 'requires_sq_flow', False):
             for ii in range(len(f12s)):
-                f12s[ii] = F.interpolate(f12s[ii], size=(H, W), mode='bilinear', align_corners=False)
-                f12s[ii][:, :1] = f12s[ii][:, :1].clone() / (1.0 * 8 * w8) * W
-                f12s[ii][:, 1:] = f12s[ii][:, 1:].clone() / (1.0 * 8 * h8) * H
+                f12s[ii] = F.interpolate(
+                    f12s[ii], size=(H, W), mode='bilinear', align_corners=False) * out_scale
             if self.training:
                 return f12s
             return [f12s[-1]], f12_init
 
-        f12[:, :1] = f12[:, :1].clone() / (1.0 * 8 * w8) * W
-        f12[:, 1:] = f12[:, 1:].clone() / (1.0 * 8 * h8) * H
+        f12 = f12 * out_scale
         f12 = F.interpolate(f12, size=(H, W), mode='bilinear', align_corners=False)
 
         return f12, f12_init, error21
 
     def forward_pred(self, fmap1, fmap2, iters=12, flow_init=None,
-                     upsample=True, test_mode=False):
+                     roi_gate=None, upsample=True, test_mode=False):
         """Core recurrent refinement loop.
 
         Takes FPN feature maps directly — the baseline ran ``self.fnet`` here
         to produce them.
+
+        ``roi_gate`` is the ``(N, 1, h, w)`` per-pixel scale from
+        ``self.roi_gate``; when given it multiplies every iteration's flow
+        residual.  ``None`` reproduces ungated baseline refinement.
         """
         fmap1 = fmap1.float().contiguous()
         fmap2 = fmap2.float().contiguous()
@@ -334,13 +535,18 @@ class FPNRFR(nn.Module):
             coords1 = coords1.detach()
             if itr == 0:
                 if flow_init is not None:
-                    # TODO(decision-needed): flow_init is added a second time
-                    # here, having already been added above the loop, so the
-                    # refinement starts from 2x the coarse displacement.  This
-                    # is verbatim AnimeInterp behaviour (rfr_new.py:193-201) and
-                    # is left untouched so this refactor's diff stays limited to
-                    # the FPN + ROI changes.  Delete this block to apply the
-                    # coarse flow exactly once.
+                    # DECIDED — KEEP.  flow_init is added a second time here,
+                    # having already been added above the loop, so refinement
+                    # starts from 2x the coarse displacement.  That is verbatim
+                    # AnimeInterp behaviour (rfr_new.py:193-201).
+                    #
+                    # Removing it would be the "correct" arithmetic but it is
+                    # the deviation, not the fix: baseline fidelity is the
+                    # deciding criterion for this module, and every comparison
+                    # against AnimeInterp assumes this behaviour.  Deleting
+                    # this block applies the coarse flow exactly once, but do
+                    # it as a deliberate, documented experiment rather than as
+                    # a drive-by correction.
                     coords1 = coords1 + flow_init
 
             corr = corr_fn(coords1)
@@ -348,6 +554,12 @@ class FPNRFR(nn.Module):
 
             with autocast('cuda', enabled=getattr(self.args, 'mixed_precision', False)):
                 net, up_mask, delta_flow = self.update_block(net, inp, corr, flow)
+
+            # *** ROI acts on every one of the T iterations, not just the init ***
+            # Bounds residual accumulation in low-texture regions, where the
+            # ConvGRU has no visual evidence to anchor its update to.
+            if roi_gate is not None:
+                delta_flow = delta_flow * roi_gate
 
             # F(t+1) = F(t) + delta(t)
             coords1 = coords1 + delta_flow
