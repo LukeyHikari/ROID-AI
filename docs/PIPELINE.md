@@ -37,20 +37,19 @@ dataset loaders are out of scope for this document.
 | 5. Super-pixel pooling | `models/sw_sgm/super_pixel_pooling.py` | ✅ |
 | 6. Color-piece matching | `models/sw_sgm/color_matching.py` | ✅ |
 | 7. Coarse flow | `models/sw_sgm/coarse_flow.py` | ✅ (orchestration in `sgm.py` is broken, see §11) |
-| 8. ROI Texture Map | `models/roi/roi_p1.py` *(new location — restructured out of the empty root-level `models/roi_p1.py`)* | ❌ |
-| 9. FPN RFR (fine flow) | `models/rfr/conv_gru.py`, `models/rfr/rfr.py` *(new)* | ❌ |
-| 10. ROI Motion Magnitude Map | `models/roi/roi_p2.py` *(new)* | ❌ |
-| 11. ROI Fusion | `models/roi/roi_fusion.py` *(new)* | ❌ |
+| 8. ROI Texture Map | `models/roi/roi_p1.py` | ✅ |
+| 9. FPN RFR (fine flow) | `models/fpn_rfr/` (`fpn_rfr.py` + vendored `corr.py`/`update.py`/`utils.py`) | ✅ |
+| 10. ROI Motion Magnitude Map | `models/roi/roi_p2.py` | ✅ |
+| 11. ROI Fusion | `models/roi/roi_fusion.py` | ✅ |
 | 12. Flow temporal + spatial scaling | `models/synthesis/flow_scaling.py` | ✅ |
-| 13. Forward warping (splatting) | `utils/softsplat.py` (kernel exists, ✅) — orchestration `models/synthesis/splat_features.py` *(new)* | ⚠️ Partial |
+| 13. Forward warping (splatting) | `utils/softsplat.py` (kernel exists, ✅) — orchestration not yet written; see §5 item 6 | ⚠️ Partial |
 | 14. DCNv2 GridNet | `models/synthesis/gridnet.py` | ⚠️ Partial (structural, not yet executed — consumes p2/p3/p4) |
 | 15. Laplacian blending → final douga | `models/synthesis/laplacian.py` | ⚠️ Partial (blending primitive + FPNToRGB decoder implemented, not yet wired/executed) |
 | Flow visualization (debug utility, not in the inference path) | `utils/visual_flow.py` (empty stub) | ❌ |
 
-**Restructure note:** `models/roi_p1.py` (currently empty, 0 bytes, at repo root of `models/`) is being
-split into three separate files under a new `models/roi/` package: `roi_p1.py` (texture map),
-`roi_p2.py` (motion map), `roi_fusion.py` (weighted fusion). Delete the old empty root-level stub
-once the package exists.
+**Restructure note (DONE):** the `models/roi/` package now holds `roi_p1.py` (texture map),
+`roi_p2.py` (motion map) and `roi_fusion.py` (weighted fusion); the empty root-level
+`models/roi_p1.py` stub has been deleted.
 
 ---
 
@@ -102,27 +101,28 @@ once the package exists.
 - **Input:** `frame0_resized`, `frame1_resized` (raw RGB frames, not VGG features — thesis specifies Gabor filtering of "raw inputs")
 - **Process:** Gabor filter bank on both frames → energy pooling across all filter-response channels to collapse to single-channel maps → element-wise max between the frame0 map and frame1 map (captures highest local texture energy per pixel) → sigmoid normalization
 - **Output:** `roi_texture_map` — `(1, H, W)`, values in `(0, 1)`
-- **Status:** ❌ Not implemented. File: `models/roi/roi_p1.py`.
+- **Status:** ✅ Implemented. File: `models/roi/roi_p1.py`.
 - **Note:** this output is also consumed by Stage 9 (concatenated into the FPN RFR's coarse-flow initialization), so it must be resizable/broadcastable to whatever spatial resolution the RFR's init step uses.
 
 ### Stage 9 — FPN Recurrent Flow Refinement (fine flow)
 - **Input:** `coarse_guidance_flow` (Stage 7), `fpn0`/`fpn1` (Stage 4), `roi_texture_map` (Stage 8)
-- **Process:** AnimeInterp-style RFR module, with two modifications: (a) the FPN (Stage 4) replaces AnimeInterp RFR's own feature extractor, (b) the ROI texture map is concatenated with the coarse-flow-derived initialization before the recurrent refinement starts. A ConvGRU recurrently predicts flow residuals over `T` iterations; each iteration updates the flow estimate per the "fine flow estimation formula" referenced in the thesis (Figure 7).
+- **Process:** AnimeInterp-style RFR module, with two modifications: (a) the FPN (Stage 4) replaces AnimeInterp RFR's own feature extractor, (b) the ROI texture map is concatenated with the coarse-flow-derived initialization before the recurrent refinement starts. **Implementation note:** the ROI map is used at *two* points, not one — the thesis-specified init concat above, plus a per-iteration gate scaling every ConvGRU flow residual. The second was added in response to `upstream_flow_issue_report.md` (RFR diverging in textureless regions); gating the init alone cannot bound residual accumulation inside the loop. See `FPN_RFR_INTEGRATION.md`. A ConvGRU recurrently predicts flow residuals over `T` iterations; each iteration updates the flow estimate per the "fine flow estimation formula" referenced in the thesis (Figure 7).
 - **Output:** `fine_flow_0to1`, `fine_flow_1to0` — bidirectional fine flow, `(2, H, W)` each, at FPN's base resolution
-- **Status:** ❌ Not implemented. Files: `models/rfr/conv_gru.py` (the recurrent cell), `models/rfr/rfr.py` (the module orchestrating init + iteration loop).
+- **Status:** ✅ Implemented as `models/fpn_rfr/` (`FPNRFR` in `fpn_rfr.py`; `corr.py`/`update.py`/`utils.py` vendored verbatim from AnimeInterp). VGG-19 + FPN are nested inside the module, and `compute_pyramid()` exposes all 5 levels so one pass per frame can serve both this stage and Stage 13 — see `FPN_RFR_INTEGRATION.md`.
+- **Input-size floor:** each side must be >= 128px. `CorrBlock` halves its volume `corr_levels - 1` times and the sampler divides by zero once an axis reaches 1px, which produced silent all-NaN output. `FPNRFR.forward` now raises instead. Inherited from RAFT/AnimeInterp (baseline `BasicEncoder` is stride-8 too, so it has the same floor) — not introduced by the FPN swap, and never reached by real crops (>=352) or inference (960x540).
 - **Open parameter:** `T` (number of refinement iterations) is **not specified by the thesis** — treat as a configurable hyperparameter (e.g. `T: int` constructor arg with a placeholder default), not a hardcoded constant. Do not invent a "correct" value; leave it tunable and flag it in code comments as TBD.
 
 ### Stage 10 — ROI Motion Magnitude Map
 - **Input:** `fine_flow_0to1`, `fine_flow_1to0` (Stage 9)
 - **Process:** compute bidirectional pixel displacement magnitude → element-wise max(forward, backward) per pixel → sigmoid normalization
 - **Output:** `roi_motion_map` — `(1, H, W)`, values in `(0, 1)`
-- **Status:** ❌ Not implemented. File: `models/roi/roi_p2.py`. Depends on Stage 9 output existing first.
+- **Status:** ✅ Implemented. File: `models/roi/roi_p2.py`.
 
 ### Stage 11 — ROI Fusion
 - **Input:** `roi_texture_map` (Stage 8), `roi_motion_map` (Stage 10)
 - **Process:** `fused_roi_map = α * roi_texture_map + (1 - α) * roi_motion_map`, with **α = 0.4** (α multiplies *texture*, so motion gets the larger (1-α)=0.6 share, weighting motion more heavily as intended; must remain a tunable constant, not hardcoded inline)
 - **Output:** `fused_roi_map` — `(1, H, W)`
-- **Status:** ❌ Not implemented. File: `models/roi/roi_fusion.py`.
+- **Status:** ✅ Implemented. File: `models/roi/roi_fusion.py`.
 - **Downstream use:** this fused map is what "concentrates geometric deformation in motion-complex regions" — it is expected to weight/gate the DCNv2 deformable convolutions in Stage 14, not just be a diagnostic output. Confirm exact injection point (offset modulation vs. feature gating) when implementing Stage 14.
 
 ### Stage 12 — Flow temporal + spatial scaling
@@ -194,10 +194,12 @@ These are gaps the thesis text doesn't resolve. Do not guess silently — surfac
 3. ~~**Stage 14 — `torchvision.ops.DeformConv2d` mask support**~~ **RESOLVED:** Verified against torchvision source (`deform_conv.py` + `deform_conv2d_kernel.cpp`). `DeformConv2d.forward(input, offset, mask=None)` supports true modulated DCNv2. Offset channels must be interleaved per sampling point (`[dy0, dx0, dy1, dx1, ...]`), confirmed against the kernel's `offset_idx = 2 * mask_idx` indexing.
 4. ~~**Stage 15 — blending counterpart**~~ **RESOLVED:** FPN level p1 (full input res, 256ch) → `FPNToRGB` 1×1 conv decoder (256→3ch) produces the blend counterpart. `fused_roi_map` serves as blend mask. See Stage 15 notes above and `models/synthesis/laplacian.py`.
 5. **`sgm.py` orchestration**: `coarse_guidance_flow_1to0 = None` overwrite is a known placeholder — left untouched intentionally, not a bug to silently patch.
+6. **Stage 13 — splat orchestration location**: the SoftSplat kernel exists (`utils/softsplat.py`); what is missing is the loop pairing each pyramid level's features with that level's scaled flow. `models/synthesis/splat_features.py` was this doc's suggested home, but a loop with exactly one caller may belong inside `models/AnimeInterp.py` instead. Decide when the wrapper is written; do not reimplement SoftSplat either way.
+7. **Stage 13 — whose features get splatted (UNRESOLVED, blocking)**: this doc's Stage 4 says the FPN output is reused by Stage 13, but `training_pipeline.md` specifies a separate `feat_ext` for warping, and `fpn_levels.md` §4 argues for keeping it separate because Part 2 freezes `flownet` — a shared FPN would leave the synthesis path with no trainable feature extractor. AnimeInterp's own design has `feat_ext` separate. `FPNRFR.compute_pyramid()` makes sharing *possible* but does not commit to it. Resolve before writing the wrapper.
 
 ---
 
 ## 6. Known non-pipeline stub files
 
 - `utils/visual_flow.py` — empty. Intended for flow visualization/debugging, not part of the inference path itself.
-- `models/roi_p1.py` (root-level, empty) — being replaced by `models/roi/roi_p1.py` per §1. Safe to delete once the new package exists.
+- `models/AnimeInterp.py` — does not exist. The wrapper tying Stages 9–15 together; blocks training Parts 2 and 3 (`train/qvi_960.py` and `train/atd_12k.py` both raise `SystemExit` on the missing import).

@@ -465,6 +465,22 @@ class FPNRFR(nn.Module):
         p4_1 = (pyramid2 if pyramid2 is not None else self.compute_pyramid(image2))[3]
         h8, w8 = p4_0.shape[-2:]
 
+        # CorrBlock halves its volume (corr_levels - 1) times; once a spatial
+        # dim reaches 1, the vendored bilinear_sampler's `2*xgrid/(W-1)`
+        # divides by zero and every downstream value becomes NaN -- silently,
+        # with correct output SHAPE, which is what makes it worth an explicit
+        # check.  Per-axis: (128, 64) fails on width alone.
+        coarsest = min(h8, w8) >> (self.args.corr_levels - 1)
+        if coarsest < 2:
+            need = (1 << (self.args.corr_levels - 1)) * 2 * 8
+            raise ValueError(
+                f"input {H}x{W} is too small: FPN p4 is {h8}x{w8}, and "
+                f"corr_levels={self.args.corr_levels} reduces that to "
+                f"{coarsest} px on the shorter axis, where the correlation "
+                f"sampler divides by zero and returns all-NaN. Each side must "
+                f"be >= {need}px (or lower corr_levels)."
+            )
+
         # ── ROI texture map -> (N, 1, h8, w8) ───────────────────────────────
         have_roi = roi_texture_map is not None
         if have_roi:
