@@ -1,123 +1,454 @@
-import torch
-import torchvision
-import torchvision.transforms as TF
-import torch.optim as optim
-import torch.nn as nn
-import torch.nn.functional as F
+"""
+qvi_960.py — PART 2 of docs/training_pipeline.md: QVI-960 training.
+
+Trains the synthesis path (``feat_ext`` + ``synnet``) on real video triplets
+while the flow network stays frozen at what Part 1 produced.
+
+    load rfr_stage_c.pth -> model.flownet (strict=False)
+    freeze flownet
+    for 200 epochs:  output = model(I0, I1, None, None, t);  L1(output[0], I_t)
+
+Two details the spec calls out explicitly, both of them easy to get wrong:
+
+**Freezing.** ``model.flownet.requires_grad = False`` — assignment on the module
+object — does nothing at all. ``nn.Module`` has no ``requires_grad`` attribute to
+intercept, so that line just adds a stray Python attribute and every flownet
+parameter keeps training. The reference script this replaces had exactly that
+bug. Freezing means iterating ``.parameters()``. On top of that the flownet is
+excluded from the optimizer by construction rather than relying on
+``requires_grad`` alone — sufficient on its own, but the explicit exclusion also
+avoids allocating optimizer state for parameters that will never move.
+
+**No SGM.** Part 2 passes ``F12i=None, F21i=None``. The precomputed SGM flow
+only enters in Part 3.
+
+``t`` is variable this phase — QVI-960's triplets are drawn at several temporal
+offsets, unlike ATD-12K's fixed true-middle frame.
+
+Status
+------
+``models/AnimeInterp.py`` does not exist yet on any branch, and PIPELINE.md marks
+Stages 12-15 (flow scaling, splatting orchestration, GridNet, Laplacian blend)
+unimplemented. **This script cannot run until that wrapper exists.** It is
+written against the module tree the spec fixes:
+
+    AnimeInterp(nn.Module)
+      .flownet  : RFR(args)                      # frozen this phase
+      .feat_ext : FeatureExtractor()             # trained
+      .fwarp    : ForwardWarp('summation')
+      .synnet   : GridNet(6, 64, 128, 96*2, 3)   # trained
+      .forward(I0, I1, F12i, F21i, t, roi_texture_map=None)
+          -> sequence whose [0] is the RGB output
+
+Usage
+-----
+    python train/qvi_960.py --trainset_root datasets/QVI-960 \\
+        --rfr_ckpt checkpoints/RFR/rfr_stage_c.pth
+"""
+
 import argparse
-import numpy as np
+import glob
 import os
+import random
+import sys
 import time
 
-from datas.QVI960 import QVI960
-from models.AnimeInterp import AnimeInterp
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader, Dataset
 
-#os.environ["CUDA_AVAILABLE_DEVICES"] = str(3)
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-# Loss Function
-def loss_fn(output, gt):
-    return F.l1_loss(output, gt)
-    #return F.l1_loss(output, gt) * 204
+from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
+from train.losses import frame_l1_loss, psnr                     # noqa: E402
+from train.roi_texture import roi_tensor_from_pair               # noqa: E402
 
-checkpoint_dir = 'checkpoints/QVI960/'
-trainset_root = 'datasets/QVI-960'
-train_size = (640, 360)
-train_crop_size = (352, 352)
-train_batch_size = 4
-epochs = 200
+# docs/training_pipeline.md, Part 2 table [LOCKED]
+MEAN = [0.429, 0.431, 0.397]
+STD = [1.0, 1.0, 1.0]
+EPOCHS = 200
+INIT_LR = 1e-4
+MILESTONES = [100, 150]      # not [45, 90] — the reference script's values
+LR_GAMMA = 0.1
+TRAIN_SIZE = (640, 360)      # (W, H)
+TRAIN_CROP = (352, 352)      # (H, W)
+BATCH_SIZE = 4               # reference value; a CLI parameter, not a constant
 
-mean = [0.429, 0.431, 0.397]
-std  = [1, 1, 1]
-
-init_learning_rate = 1e-4
-milestones = [45, 90]
-
-# preparing transform & datasets
-normalize1 = TF.Normalize(mean, [1.0, 1.0, 1.0])
-normalize2 = TF.Normalize([0, 0, 0], std)
-trans = TF.Compose([TF.ToTensor(), normalize1, normalize2, ])
-
-revmean = [-x for x in mean]
-revstd = [1.0/x for x in std]
-revnormalize1 = TF.Normalize([0.0, 0.0, 0.0], revstd)
-revnormalize2 = TF.Normalize(revmean, [1.0, 1.0, 1.0])
-revNormalize = TF.Compose([revnormalize1, revnormalize2])
-
-revtrans = TF.Compose([revnormalize1, revnormalize2, TF.ToPILImage()])
-
-trainset = QVI960(trainset_root, trans, train_size, train_crop_size, train=True)
-trainloader = torch.utils.data.DataLoader(trainset, batch_size=train_batch_size, shuffle=True, num_workers=20)
-
-model = AnimeInterp(path=None).cuda()
-# Freeze RFR
-model.flownet.requires_grad = False
-# print(model)
-
-model = nn.DataParallel(model)
-
-# Optimizer
-params = list(model.module.feat_ext.parameters()) + list(model.module.synnet.parameters())
-optimizer = optim.Adam(params, lr=init_learning_rate)
-
-# Scheduler
-scheduler = optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=0.1)
-
-print('Everything prepared. Ready to train...')
-
-ret = model.load_state_dict(torch.load("checkpoints/animeinterp+gma.pth")["model_state_dict"], strict=True)
-print(ret)
-
-if not os.path.exists(checkpoint_dir):
-    os.mkdir(checkpoint_dir)
+IMAGE_EXTS = ('*.png', '*.jpg', '*.jpeg', '*.bmp')
 
 
-for epoch in range(epochs):
-    # Resume
-    if os.path.exists(checkpoint_dir + str(epoch) + ".pth"):
-        temp = torch.load(checkpoint_dir + str(epoch) + ".pth")
-        ret = model.load_state_dict(temp['state_dict'])
-        print(ret)
-        optimizer.load_state_dict(temp['optimizer'])
-        scheduler.load_state_dict(temp['scheduler'])
+# ---------------------------------------------------------------------------
+# dataset
+# ---------------------------------------------------------------------------
 
-        # optimizer.param_groups[0]['lr'] = 0.000001
+class QVI960(Dataset):
+    """QVI-960 triplets — ``(I0, I_t, I1)`` with variable ``t``.
 
-        print(f"Epoch {epoch} Checkpoint loaded!")
-        continue
+    Expects one directory per clip, each holding that clip's frames in
+    filename-sortable order::
 
-    iLoss = 0
-    start = time.time()
-    for trainIndex, (trainData, t) in enumerate(trainloader, 0):
-        print(f"\r{trainIndex+1}/{len(trainloader)}", end='', flush='')
+        <root>/<clip>/00000.png
+        <root>/<clip>/00001.png
+        ...
 
-        # Get the input and the target from the training set
-        frame0, frameT, frame1 = trainData
+    The exact layout depends on how the dataset lands on the training host, so
+    ``--frame_glob`` overrides the per-clip pattern rather than the layout being
+    assumed.
 
-        I0 = frame0.cuda()
-        I1 = frame1.cuda()
-        IT = frameT.cuda()
-        t = t.view(t.size(0,), 1, 1, 1).float().cuda()
+    Temporal sampling reproduces the spec's "960fps randomly downsampled to
+    240fps/480fps for augmentation, prior to triplet extraction": a gap of 4
+    source frames is 240fps, a gap of 2 is 480fps. ``I_t`` is drawn uniformly
+    from strictly inside the gap, so ``t`` takes 0.5 at gap 2 and
+    {0.25, 0.5, 0.75} at gap 4.
 
-        optimizer.zero_grad()
-        output = model(I0, I1, None, None, t) # SGM flows are not used in this training
-        loss = loss_fn(output[0], IT)
-        loss.backward()
-        optimizer.step()
+    Only ``(I0, I_t, I1)`` is produced. The spec is explicit that QVI's original
+    4-input/7-target quadratic scheme is **not** implemented — this architecture
+    is 2-frame-in, 1-frame-out.
+    """
 
-        iLoss += loss.item()
-    
-    end = time.time()
-    print("Epoch {} Loss: {} Time: {:.2f} min".format(epoch, iLoss, (end - start) / 60))
-    with open('train.log', 'a') as f:
-        f.write("Epoch {} Loss: {} Time: {:.2f} min\n".format(epoch, iLoss, (end - start) / 60))
-    
-    checkpoints = {
-        'state_dict': model.state_dict(),
-        'optimizer': optimizer.state_dict(),
-        'scheduler': scheduler.state_dict(),
-    }
-    torch.save(checkpoints, checkpoint_dir + str(epoch) + ".pth")
+    def __init__(self, root, resize=TRAIN_SIZE, crop_size=TRAIN_CROP,
+                 train=True, gaps=(2, 4), frame_glob=None, use_roi=True):
+        self.root = root
+        self.train = train
+        self.gaps = tuple(sorted(gaps))
+        self.use_roi = use_roi
+        self.augmentor = TripletAugmentor(resize=resize, crop_size=crop_size,
+                                          train=train)
 
-    # Increment scheduler count
-    scheduler.step()
-    
+        clip_dirs = sorted(d for d in glob.glob(os.path.join(root, '*'))
+                           if os.path.isdir(d))
+        if not clip_dirs:
+            raise SystemExit(
+                f"no clip directories under {root}. QVI-960 is expected as one "
+                f"directory per clip; pass --trainset_root pointing at the "
+                f"parent of those directories.")
+
+        self.clips = []
+        for d in clip_dirs:
+            frames = []
+            if frame_glob:
+                frames = sorted(glob.glob(os.path.join(d, frame_glob)))
+            else:
+                for ext in IMAGE_EXTS:
+                    frames.extend(glob.glob(os.path.join(d, ext)))
+                frames = sorted(frames)
+            if len(frames) > max(self.gaps):
+                self.clips.append(frames)
+
+        # One index entry per usable start position, at the largest gap, so the
+        # sampler cannot pick a window that runs off the end of a clip.
+        max_gap = max(self.gaps)
+        self.samples = [(ci, k)
+                        for ci, frames in enumerate(self.clips)
+                        for k in range(len(frames) - max_gap)]
+        if not self.samples:
+            raise SystemExit(f"no usable triplets under {root}")
+
+    def __len__(self):
+        return len(self.samples)
+
+    @staticmethod
+    def _read_rgb(path):
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"could not read {path}")
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    def __getitem__(self, index):
+        ci, k = self.samples[index]
+        frames = self.clips[ci]
+
+        if self.train:
+            gap = random.choice(self.gaps)
+            j = random.randint(k + 1, k + gap - 1)
+        else:
+            gap = max(self.gaps)
+            j = k + gap // 2
+        t = (j - k) / float(gap)
+
+        triplet = [self._read_rgb(frames[k]),
+                   self._read_rgb(frames[j]),
+                   self._read_rgb(frames[k + gap])]
+
+        triplet, t, _, _ = self.augmentor(triplet, t=t)
+
+        # Spec order, carried over from Part 1: the ROI map describes the
+        # augmented images, so it is computed here rather than earlier.
+        roi = (roi_tensor_from_pair(triplet[0], triplet[2]) if self.use_roi
+               else torch.zeros(1, *triplet[0].shape[:2], dtype=torch.float32))
+
+        return {
+            'I0': to_image_tensor(triplet[0], MEAN, STD),
+            'IT': to_image_tensor(triplet[1], MEAN, STD),
+            'I1': to_image_tensor(triplet[2], MEAN, STD),
+            't': torch.tensor(t, dtype=torch.float32),
+            'roi': roi,
+        }
+
+
+# ---------------------------------------------------------------------------
+# model
+# ---------------------------------------------------------------------------
+
+def build_model(args, device):
+    """Instantiate AnimeInterp, load Part 1's RFR, freeze the flow network."""
+    try:
+        from models.AnimeInterp import AnimeInterp
+    except ImportError as exc:
+        raise SystemExit(
+            "models/AnimeInterp.py does not exist yet, so Part 2 cannot run:\n"
+            f"    {exc}\n"
+            "It needs Stages 12-15 (flow scaling, splatting orchestration, "
+            "GridNet, Laplacian blend), which PIPELINE.md marks unimplemented; "
+            "models/synthesis/ currently lives only on branch "
+            "upstream/feat/synthesis-module. See this file's docstring for the "
+            "module tree and forward signature this trainer expects."
+        ) from exc
+
+    model = AnimeInterp(path=None).to(device)
+
+    # Part 1's output holds the RFR and its nested FPN only — feat_ext and
+    # synnet keys do not exist in it, hence strict=False here and strict=True
+    # everywhere else.
+    if args.rfr_ckpt:
+        ckpt = torch.load(args.rfr_ckpt, map_location=device, weights_only=False)
+        state = ckpt.get('model', ckpt)
+        result = model.flownet.load_state_dict(state, strict=False)
+        print(f"  loaded {args.rfr_ckpt} into flownet")
+        if result.missing_keys:
+            print(f"    missing keys ({len(result.missing_keys)}): "
+                  f"{result.missing_keys[:5]}{' ...' if len(result.missing_keys) > 5 else ''}")
+        if result.unexpected_keys:
+            print(f"    unexpected keys ({len(result.unexpected_keys)}): "
+                  f"{result.unexpected_keys[:5]}{' ...' if len(result.unexpected_keys) > 5 else ''}")
+    else:
+        print("  WARNING: --rfr_ckpt not given; flownet starts from random "
+              "weights and is then frozen, which trains synthesis against noise.")
+
+    # Freeze by iterating parameters — see the module docstring on why setting
+    # the attribute on the module does nothing. Recursive, so the nested FPN and
+    # its VGG-19 are covered.
+    frozen = 0
+    for p in model.flownet.parameters():
+        p.requires_grad = False
+        frozen += p.numel()
+    model.flownet.eval()
+
+    # And excluded from the optimizer outright, not merely left with
+    # requires_grad=False.
+    trainable = [p for n, p in model.named_parameters()
+                 if not n.startswith('flownet.') and p.requires_grad]
+    leaked = [n for n, p in model.named_parameters()
+              if n.startswith('flownet.') and p.requires_grad]
+    if leaked:
+        raise SystemExit(f"flownet parameters still require grad: {leaked[:5]}")
+
+    print(f"  frozen flownet parameters:  {frozen:,}")
+    print(f"  trainable parameters:       {sum(p.numel() for p in trainable):,}")
+    return model, trainable
+
+
+def forward_model(model, I0, I1, t, roi):
+    """One forward pass. ``F12i``/``F21i`` are None — Part 2 uses no SGM flow.
+
+    The Gabor ROI map is computed in the dataloader and passed in, rather than
+    being derived inside the model from I0/I1. Three reasons, in order of weight:
+
+    1. **It matches inference.** PIPELINE.md makes the Gabor map Stage 8 — its
+       own pipeline stage, listed as an *input* to Stage 9. So the inference path
+       already computes it outside the model. Training computing it somewhere
+       else would make the two paths disagree about the one thing this
+       architecture is making a claim about.
+    2. The Gabor bank is CPU-only cv2. In the loader it runs across
+       ``--num_workers`` overlapped with GPU compute; inside ``forward`` it would
+       be a GPU->CPU->GPU round trip on the critical path, once per batch.
+    3. Parts 2 and 3 hand the model *normalised* images. An in-model Gabor would
+       have to un-normalise them first to recover the raw texture energy it is
+       defined over — a silent-corruption trap with no upside.
+
+    This was an open question while the spec gave the wrapper no parameter to
+    receive the map through; it is settled, and the spec's signature now carries
+    ``roi_texture_map``.
+    """
+    return model(I0, I1, None, None, t, roi_texture_map=roi)
+
+
+# ---------------------------------------------------------------------------
+# training
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--trainset_root', required=True,
+                    help='QVI-960 root — one directory per clip')
+    ap.add_argument('--valset_root', default=None,
+                    help='optional held-out clips for L1/PSNR logging')
+    ap.add_argument('--frame_glob', default=None,
+                    help="per-clip frame pattern, e.g. 'frame_*.png'")
+    ap.add_argument('--rfr_ckpt', default='checkpoints/RFR/rfr_stage_c.pth',
+                    help="Part 1 output; loaded into flownet with strict=False")
+    ap.add_argument('--checkpoint_dir', default='checkpoints/QVI960')
+    ap.add_argument('--resume', default=None,
+                    help='checkpoint to resume from (default: latest in --checkpoint_dir)')
+    ap.add_argument('--no_auto_resume', action='store_true')
+
+    ap.add_argument('--epochs', type=int, default=EPOCHS)
+    ap.add_argument('--batch_size', type=int, default=BATCH_SIZE,
+                    help='spec value 4; adjust to actual GPU capacity')
+    ap.add_argument('--lr', type=float, default=INIT_LR)
+    ap.add_argument('--milestones', type=int, nargs='+', default=MILESTONES)
+    ap.add_argument('--crop', type=int, nargs=2, default=TRAIN_CROP, metavar=('H', 'W'))
+    ap.add_argument('--resize', type=int, nargs=2, default=TRAIN_SIZE, metavar=('W', 'H'))
+    ap.add_argument('--gaps', type=int, nargs='+', default=[2, 4],
+                    help='frame gaps: 4=240fps, 2=480fps from the 960fps source')
+
+    ap.add_argument('--num_workers', type=int, default=8)
+    ap.add_argument('--no_roi', action='store_true', help='ablation')
+    ap.add_argument('--log_file', default='train_qvi960.log')
+    ap.add_argument('--seed', type=int, default=1234)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    random.seed(args.seed)
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
+
+    print("PART 2 / QVI-960")
+    print(f"  epochs={args.epochs} batch={args.batch_size} lr={args.lr} "
+          f"milestones={args.milestones} resize={tuple(args.resize)} "
+          f"crop={tuple(args.crop)} device={device}")
+
+    trainset = QVI960(args.trainset_root, resize=tuple(args.resize),
+                      crop_size=tuple(args.crop), train=True,
+                      gaps=tuple(args.gaps), frame_glob=args.frame_glob,
+                      use_roi=not args.no_roi)
+    trainloader = DataLoader(trainset, batch_size=args.batch_size, shuffle=True,
+                             num_workers=args.num_workers, drop_last=True,
+                             pin_memory=(device == 'cuda'),
+                             persistent_workers=args.num_workers > 0)
+    print(f"  {len(trainset)} training triplets from {len(trainset.clips)} clips")
+
+    valloader = None
+    if args.valset_root:
+        valset = QVI960(args.valset_root, resize=tuple(args.resize),
+                        crop_size=tuple(args.crop), train=False,
+                        gaps=tuple(args.gaps), frame_glob=args.frame_glob,
+                        use_roi=not args.no_roi)
+        valloader = DataLoader(valset, batch_size=args.batch_size, shuffle=False,
+                               num_workers=args.num_workers,
+                               pin_memory=(device == 'cuda'))
+        print(f"  {len(valset)} validation triplets")
+
+    model, trainable = build_model(args, device)
+    model = nn.DataParallel(model) if torch.cuda.device_count() > 1 else model
+    core = model.module if isinstance(model, nn.DataParallel) else model
+
+    optimizer = optim.Adam(trainable, lr=args.lr)     # no weight decay, per spec
+    scheduler = optim.lr_scheduler.MultiStepLR(optimizer, milestones=args.milestones,
+                                               gamma=LR_GAMMA)
+
+    start_epoch = 0
+    resume_path = args.resume or (None if args.no_auto_resume
+                                  else latest_checkpoint(args.checkpoint_dir))
+    if resume_path:
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        core.load_state_dict(ckpt['state_dict'], strict=True)
+        optimizer.load_state_dict(ckpt['optimizer'])
+        scheduler.load_state_dict(ckpt['scheduler'])
+        start_epoch = ckpt['epoch'] + 1
+        print(f"  resumed {resume_path}; continuing from epoch {start_epoch}")
+
+    for epoch in range(start_epoch, args.epochs):
+        model.train()
+        core.flownet.eval()          # frozen — keep it out of training mode
+        total_loss, n_batches = 0.0, 0
+        start = time.time()
+
+        for i, batch in enumerate(trainloader):
+            I0 = batch['I0'].to(device, non_blocking=True)
+            IT = batch['IT'].to(device, non_blocking=True)
+            I1 = batch['I1'].to(device, non_blocking=True)
+            roi = None if args.no_roi else batch['roi'].to(device, non_blocking=True)
+            # (N, 1, 1, 1) so it broadcasts against feature maps.
+            t = batch['t'].view(-1, 1, 1, 1).float().to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            output = forward_model(model, I0, I1, t, roi)
+            loss = frame_l1_loss(output[0], IT)   # single L1, no sequence loss
+            loss.backward()
+            optimizer.step()
+
+            total_loss += loss.item()
+            n_batches += 1
+            print(f"\r  epoch {epoch} {i + 1}/{len(trainloader)} "
+                  f"loss={total_loss / n_batches:.5f}", end='', flush=True)
+
+        print()
+        mins = (time.time() - start) / 60
+        line = (f"Epoch {epoch} Loss: {total_loss / max(n_batches, 1):.6f} "
+                f"Time: {mins:.2f} min")
+
+        if valloader is not None:
+            val_l1, val_psnr = evaluate(model, valloader, device, args)
+            line += f" | val_L1: {val_l1:.6f} val_PSNR: {val_psnr:.3f} dB"
+
+        print(line)
+        with open(args.log_file, 'a') as f:
+            f.write(line + '\n')
+
+        # Per-epoch, after the epoch — MultiStepLR counts epochs, not steps.
+        scheduler.step()
+
+        torch.save({
+            'state_dict': core.state_dict(),   # all 4 submodules, one file
+            'optimizer': optimizer.state_dict(),
+            'scheduler': scheduler.state_dict(),
+            'epoch': epoch,
+            'args': vars(args),
+        }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"))
+
+    if device == 'cuda':
+        print(f"peak VRAM: {torch.cuda.max_memory_allocated() / 1024 ** 3:.2f} GiB "
+              f"at batch_size={args.batch_size}")
+    print(f"Part 2 complete. Load {args.checkpoint_dir}/{args.epochs - 1}.pth "
+          f"into train/atd_12k.py with strict=True.")
+
+
+@torch.no_grad()
+def evaluate(model, loader, device, args):
+    """Mean L1 and PSNR on the held-out split."""
+    model.eval()
+    l1_total, psnr_total, n = 0.0, 0.0, 0
+    for batch in loader:
+        I0 = batch['I0'].to(device)
+        IT = batch['IT'].to(device)
+        I1 = batch['I1'].to(device)
+        roi = None if args.no_roi else batch['roi'].to(device)
+        t = batch['t'].view(-1, 1, 1, 1).float().to(device)
+        output = forward_model(model, I0, I1, t, roi)
+        l1_total += frame_l1_loss(output[0], IT).item()
+        psnr_total += psnr(output[0], IT)
+        n += 1
+    model.train()
+    return l1_total / max(n, 1), psnr_total / max(n, 1)
+
+
+def latest_checkpoint(checkpoint_dir):
+    """Highest-numbered ``<epoch>.pth`` in the directory, or None."""
+    paths = glob.glob(os.path.join(checkpoint_dir, '*.pth'))
+    epochs = []
+    for p in paths:
+        stem = os.path.splitext(os.path.basename(p))[0]
+        if stem.isdigit():
+            epochs.append((int(stem), p))
+    return max(epochs)[1] if epochs else None
+
+
+if __name__ == '__main__':
+    main()
