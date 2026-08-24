@@ -23,13 +23,21 @@ AnimeInterp(nn.Module)
 │                                     #   (once, pre-loop), and a separate per-iteration
 │                                     #   sigmoid gate scaling every ConvGRU flow delta
 │                                     #   (all T refinement steps) -- see FPN_RFR_INTEGRATION.md
-├── (warping features)               # NOT a separate extractor: PIPELINE.md Stage 4
-│                                     #   specifies ONE VGG+FPN pass per frame, shared
-│                                     #   between Stage 9 (flownet, p4) and Stage 13
-│                                     #   (splatting, p1-p4). Call
-│                                     #   flownet.compute_pyramid(frame) once per frame
-│                                     #   and pass the result into flownet.forward via
-│                                     #   pyramid1/pyramid2 rather than re-running it.
+├── feat_ext: FPN(out_channels=256)   # SEPARATE FPN head for warping -- own weights,
+│                                     #   NOT shared with flownet.fpn. Random init;
+│                                     #   TRAINED in Part 2 while flownet is frozen.
+│                                     #   Just an FPN instance -- no wrapper class.
+│                                     #   Emits p1-p4 for Stage 13 splatting.
+│                                     #   Shares only the FROZEN VGG-19 backbone:
+│                                     #     v = flownet.vgg_features(frame)   # 1 pass
+│                                     #     flownet.fpn(v) -> p4    (flow)
+│                                     #     feat_ext(v)    -> p1-p4 (synthesis)
+│                                     #   SharedVgg19 is frozen in every phase, so
+│                                     #   sharing it costs no gradient independence
+│                                     #   and avoids a second 20M-param VGG pass.
+│                                     #   Pass flownet.fpn's output into
+│                                     #   flownet.forward via pyramid1/pyramid2 so the
+│                                     #   flow head is not recomputed either.
 ├── fwarp: ForwardWarp('summation')  # softsplat-based forward warping
 └── synnet: GridNet(6, 512, 512, 512, 3)  # synthesis -- 512 = concat(warp_0to1,
                                       #   warp_1to0) at 256ch each, per p2/p3/p4 level
@@ -184,11 +192,11 @@ transform, not just repositioning of pixels).
 
 | Param | Value | Note |
 |---|---|---|
-| Epochs | 50 | not 100 (a reference script's value -- overridden) |
-| Batch size | 16 | not 3 (a reference script's value -- overridden, assumes stronger GPU) |
+| Epochs | 50 | the paper's value ("another 50 epochs"); a reference script used 100 |
+| Batch size | 16 | the paper's value ("batch size 16"); a reference script used 3 |
 | LR | constant 1e-6 | no scheduler |
 | Rescale | 960x540 | |
-| Crop | 384x384 | not 380x380 (paper's literal value -- overridden for divisibility by 8) |
+| Crop | 384x384 | **the one real deviation**: paper says 380x380, raised to 384 for divisibility by 8 |
 | Normalization | mean=[0.429, 0.431, 0.397], std=[1,1,1] | carried from Part 2, NOT reset to identity |
 | Optimizer | Adam, no weight decay | |
 | Loss | single L1 on final output | `F.l1_loss(output[0], IT)` |

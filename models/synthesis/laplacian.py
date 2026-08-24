@@ -167,9 +167,24 @@ class LaplacianBlend(nn.Module):
 class FPNToRGB(nn.Module):
     """Lightweight 1x1 decoder: FPN p1 features (256ch) -> RGB (3ch).
 
+    Input (RESOLVED): the ``t``-weighted average of the two warped p1 directions
+    from ``feat_ext`` -- NOT one direction alone, and not their concatenation::
+
+        p1_t = (1 - t) * warp_0to1[p1] + t * warp_1to0[p1]
+
+    Same convention ``flow_scaling.py`` already applies to the flows themselves,
+    symmetric under the triplet-order reversal both trainers use, and keeps this
+    decoder at 256 input channels.  Polarity: as ``t -> 0`` the 0->1 flow scales
+    to zero, that warp becomes identity on frame 0, and its weight ``(1-t) -> 1``,
+    so the blend counterpart returns frame 0 exactly.
+
+    Note the p1 comes from ``feat_ext`` (the synthesis FPN head), not from
+    ``flownet.fpn`` -- see PIPELINE.md section 5 item 7.
+
     Usage:
         fpn_decoder = FPNToRGB(in_channels=256)
-        image_b = fpn_decoder(fpn0_p1_warped)  # (B, 3, H, W)
+        p1_t = (1 - t) * warp_0to1_p1 + t * warp_1to0_p1
+        image_b = fpn_decoder(p1_t)             # (B, 3, H, W)
         final = laplacian_blend(gridnet_rgb_output, image_b, fused_roi_map)
     """
 

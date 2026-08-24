@@ -43,12 +43,21 @@ docs/training_pipeline.md's checkpointing rule assumes ("one file per
 checkpoint, always"), and so Part 1 can train a standalone RFR before any
 AnimeInterp wrapper exists.
 
-But the pass is shareable, not private: PIPELINE.md §Stage 4 specifies ONE
-VGG+FPN pass per frame feeding both this module (Stage 9, p4 only) and the
-synthesis path (Stage 13's splatting, p1-p4).  So `compute_pyramid()` is
-public and `forward()` takes optional `pyramid1`/`pyramid2` — the synthesis
-path computes once and hands the result in; Part 1 passes nothing and this
-module runs the pass itself.  Both routes hit the same weights.
+What is shared with the synthesis path is the BACKBONE ONLY.  Stage 13 splats
+a separate `feat_ext` head -- its own `FPN(out_channels=256)`, random-init and
+trained in Part 2 while this module is frozen -- NOT this module's `fpn`.
+Sharing the FPN head would leave Part 2's synthesis path with no trainable
+feature extractor, contradicting the paper's section 4.4.  But `SharedVgg19`
+never trains in any phase, so both heads read one frozen VGG pass:
+
+    v = flownet.vgg_features(frame)   # one pass, frozen
+    flownet.fpn(v) -> p4              # flow       (this module)
+    feat_ext(v)    -> p1-p4           # synthesis  (separate head)
+
+`compute_pyramid()` (= `fpn(vgg_features(x))`) and `forward()`'s optional
+`pyramid1`/`pyramid2` exist so the wrapper can build this module's own pyramid
+once and not have `forward` recompute it.  Part 1 passes nothing and this
+module runs the pass itself.
 """
 
 import warnings
@@ -371,8 +380,25 @@ class FPNRFR(nn.Module):
         same [0, 255] tensors to the correlation volume and photometric error
         term untouched.
         """
+        return self.fpn(self.vgg_features(image_255))
+
+    def vgg_features(self, image_255):
+        """The 5 frozen VGG-19 stages for one frame, before any FPN head.
+
+        Public so the synthesis path can share this pass.  ``feat_ext`` is a
+        SECOND, independent ``FPN`` head (trained in Part 2, while this
+        module's own ``fpn`` is frozen) -- but it reads the same VGG stages,
+        because ``SharedVgg19`` is frozen in every phase and is therefore a
+        pure feature provider with nothing to duplicate.  One VGG pass per
+        frame, two FPN heads.  See docs/training_pipeline.md's module tree.
+
+        Images arrive float32 in [0, 255]; VGG-19 wants ImageNet-normalised
+        [0, 1], so that conversion lives here rather than in the dataloader,
+        which also feeds these same [0, 255] tensors to the correlation volume
+        and photometric error term untouched.
+        """
         x = (image_255 / 255.0 - self._vgg_mean) / self._vgg_std
-        return self.fpn(list(self.vgg(x)))
+        return list(self.vgg(x))
 
     def initialize_flow(self, fmap):
         """Coordinate grids at the FPN feature resolution.

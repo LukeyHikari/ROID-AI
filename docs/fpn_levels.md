@@ -95,18 +95,19 @@ features while the flow path is held fixed.
 
 **Resolve the doc conflict in favour of `training_pipeline.md`:** `feat_ext` stays separate.
 
-> [!IMPORTANT]
-> **This section's recommendation is currently NOT what the other docs say.** After
-> `models/fpn_rfr/` landed, `FPNRFR.compute_pyramid()` was made public and
-> `forward()` gained optional `pyramid1`/`pyramid2` args specifically to allow the
-> shared-pass arrangement this section argues against, and `training_pipeline.md`'s
-> module tree was edited to match. The Part 2 objection above was not weighed at the
-> time and still stands unanswered.
+> [!NOTE]
+> **RESOLVED in favour of this section.** `feat_ext` stays separate: its own
+> `FPN(out_channels=256)` head with its own weights, random-init and trained in
+> Part 2 while `flownet` is frozen. The Part 2 objection above is the deciding
+> argument, and the paper's own §4.4 agrees — it fixes RFR's weights and trains
+> "the rest parts of proposed network" for 200 epochs, which requires the synthesis
+> extractor to be trainable.
 >
-> Note the code change itself is neutral — `compute_pyramid()` makes sharing
-> *possible* without forcing it; a separate `feat_ext` remains fully available.
-> What is committed is only the doc wording. Tracked as `PIPELINE.md` §5 item 7;
-> resolve before writing `models/AnimeInterp.py`.
+> One refinement: `feat_ext` shares the **frozen** `SharedVgg19` backbone with
+> `flownet` (via `FPNRFR.vgg_features()`), since VGG-19 never trains in any phase
+> and is a pure feature provider. One VGG pass per frame, two independent FPN
+> heads. This keeps gradient independence exactly as this section requires while
+> avoiding a duplicated 20M-parameter backbone pass.
 
 ## 5. Recommended action
 
