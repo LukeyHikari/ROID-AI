@@ -9,6 +9,7 @@ how this fits into the overall ROID-AI inference pipeline.
 """
 
 import numpy as np
+import torch
 import cv2
 
 
@@ -90,6 +91,39 @@ def get_roi_motion_map(flow_0to1, flow_1to0):
     mag_1to0 = compute_displacement_magnitude(flow_1to0)
     combined = bidirectional_max_select(mag_0to1, mag_1to0)
     return normalize_sigmoid(combined)
+
+
+# ---------------------------------------------------------------------------
+# 5b. Batched, differentiable torch entrypoint (training/inference path)
+# ---------------------------------------------------------------------------
+
+def get_roi_motion_map_torch(flow_0to1, flow_1to0, eps=1e-6):
+    """Torch equivalent of `get_roi_motion_map`, batched and differentiable.
+
+    The numpy version above is single-sample and breaks the autograd graph, so
+    `models/ROIDAI.py` cannot call it inside `forward` — it would force a
+    GPU->CPU->GPU round trip per batch and reject batch > 1. This mirrors the
+    same three steps (magnitude -> bidirectional max -> z-score sigmoid) on
+    `(N, 2, H, W)` tensors, keeping the graph intact so Part 3 can backprop
+    from the ROI map into the flow that produced it.
+
+    Two details that must match the numpy version exactly or the two paths
+    drift apart:
+
+    - z-scoring is **per sample**, not across the batch, matching the numpy
+      version's per-frame-pair statistics.
+    - `unbiased=False` — numpy's `.std()` is population std (ddof=0) while
+      torch defaults to the sample std (ddof=1).
+
+    Returns `(N, 1, H, W)` float32 in (0, 1).
+    """
+    mag = torch.maximum(
+        torch.linalg.vector_norm(flow_0to1, dim=1, keepdim=True),
+        torch.linalg.vector_norm(flow_1to0, dim=1, keepdim=True),
+    )
+    mean = mag.mean(dim=(1, 2, 3), keepdim=True)
+    std = mag.std(dim=(1, 2, 3), keepdim=True, unbiased=False) + eps
+    return torch.sigmoid((mag - mean) / std)
 
 
 # ---------------------------------------------------------------------------

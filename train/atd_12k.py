@@ -35,7 +35,7 @@ across rather than reset to identity.
 
 Status
 ------
-As with Part 2, ``models/AnimeInterp.py`` does not exist yet, so **this script
+As with Part 2, ``models/ROIDAI.py`` is the wrapper, so **this script
 cannot run**. See train/qvi_960.py's docstring for the module tree expected.
 
 Usage
@@ -195,17 +195,17 @@ class AniTripletWithSGMFlow(Dataset):
 # ---------------------------------------------------------------------------
 
 def build_model(args, device):
-    """Instantiate AnimeInterp and load Part 2's checkpoint with strict=True."""
+    """Instantiate ROIDAI and load Part 2's checkpoint with strict=True."""
     try:
-        from models.AnimeInterp import AnimeInterp
+        from models.ROIDAI import ROIDAI
     except ImportError as exc:
         raise SystemExit(
-            "models/AnimeInterp.py does not exist yet, so Part 3 cannot run:\n"
+            "models/ROIDAI.py could not be imported, so Part 3 cannot run:\n"
             f"    {exc}\n"
             "See train/qvi_960.py's docstring for the module tree expected."
         ) from exc
 
-    model = AnimeInterp(path=None).to(device)
+    model = ROIDAI(path=None).to(device)
 
     if args.part2_ckpt:
         ckpt = torch.load(args.part2_ckpt, map_location=device, weights_only=False)

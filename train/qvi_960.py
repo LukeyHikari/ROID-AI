@@ -27,12 +27,12 @@ offsets, unlike ATD-12K's fixed true-middle frame.
 
 Status
 ------
-``models/AnimeInterp.py`` does not exist yet on any branch, and PIPELINE.md marks
+``models/ROIDAI.py`` is the wrapper on any branch, and PIPELINE.md marks
 Stages 12-15 (flow scaling, splatting orchestration, GridNet, Laplacian blend)
 unimplemented. **This script cannot run until that wrapper exists.** It is
 written against the module tree the spec fixes:
 
-    AnimeInterp(nn.Module)
+    ROIDAI(nn.Module)
       .flownet  : RFR(args)                      # frozen this phase
       .feat_ext : FeatureExtractor()             # trained
       .fwarp    : ForwardWarp('summation')
@@ -196,12 +196,12 @@ class QVI960(Dataset):
 # ---------------------------------------------------------------------------
 
 def build_model(args, device):
-    """Instantiate AnimeInterp, load Part 1's RFR, freeze the flow network."""
+    """Instantiate ROIDAI, load Part 1's RFR, freeze the flow network."""
     try:
-        from models.AnimeInterp import AnimeInterp
+        from models.ROIDAI import ROIDAI
     except ImportError as exc:
         raise SystemExit(
-            "models/AnimeInterp.py does not exist yet, so Part 2 cannot run:\n"
+            "models/ROIDAI.py could not be imported, so Part 2 cannot run:\n"
             f"    {exc}\n"
             "It needs Stages 12-15 (flow scaling, splatting orchestration, "
             "GridNet, Laplacian blend), which PIPELINE.md marks unimplemented; "
@@ -210,7 +210,7 @@ def build_model(args, device):
             "module tree and forward signature this trainer expects."
         ) from exc
 
-    model = AnimeInterp(path=None).to(device)
+    model = ROIDAI(path=None).to(device)
 
     # Part 1's output holds the RFR and its nested FPN only — feat_ext and
     # synnet keys do not exist in it, hence strict=False here and strict=True
