@@ -37,12 +37,18 @@ context split is [hidden_dim=128, context_dim=128] = 256.  FPN p4 is also 256ch,
 so both the correlation path and the context path take p4 with no projection
 layer anywhere.
 
-VGG-19 + FPN are nested inside this module (`self.vgg`, `self.fpn`) rather
-than run by the caller — `forward()` takes raw ``[0, 255]`` frames and derives
-p4 itself.  That way `state_dict()` captures the FPN's lateral1-5/out1-5
-weights the way docs/training_pipeline.md's checkpointing rule assumes ("one
-file per checkpoint, always"), instead of them living outside this module and
-going unsaved.
+VGG-19 + FPN are nested inside this module (`self.vgg`, `self.fpn`) so that
+`state_dict()` captures the FPN's lateral1-5/out1-5 weights the way
+docs/training_pipeline.md's checkpointing rule assumes ("one file per
+checkpoint, always"), and so Part 1 can train a standalone RFR before any
+AnimeInterp wrapper exists.
+
+But the pass is shareable, not private: PIPELINE.md §Stage 4 specifies ONE
+VGG+FPN pass per frame feeding both this module (Stage 9, p4 only) and the
+synthesis path (Stage 13's splatting, p1-p4).  So `compute_pyramid()` is
+public and `forward()` takes optional `pyramid1`/`pyramid2` — the synthesis
+path computes once and hands the result in; Part 1 passes nothing and this
+module runs the pass itself.  Both routes hit the same weights.
 """
 
 import warnings
@@ -335,8 +341,14 @@ class FPNRFR(nn.Module):
             out.append((float(lvl), float(self.roi_gate_fn(roi).mean())))
         return out
 
-    def _p4(self, image_255):
-        """FPN level p4 for one frame.
+    def compute_pyramid(self, image_255):
+        """Full FPN pyramid ``[p1, p2, p3, p4, p5]`` for one frame.
+
+        Public because the synthesis path needs it: PIPELINE.md §Stage 4 has a
+        single FPN pass per frame feeding both Stage 9 (this module, p4 only)
+        and Stage 13 (splatting, p1-p4).  The caller runs this once per frame
+        and hands the result back into ``forward`` via ``pyramid1``/``pyramid2``
+        rather than paying for a second VGG+FPN pass.
 
         Images arrive as float32 in [0, 255] (see ``forward``'s docstring);
         VGG-19 needs ImageNet-normalised [0, 1] input, so that conversion
@@ -345,9 +357,7 @@ class FPNRFR(nn.Module):
         term untouched.
         """
         x = (image_255 / 255.0 - self._vgg_mean) / self._vgg_std
-        c1, c2, c3, c4, c5 = self.vgg(x)
-        _, _, _, p4, _ = self.fpn([c1, c2, c3, c4, c5])
-        return p4
+        return self.fpn(list(self.vgg(x)))
 
     def initialize_flow(self, fmap):
         """Coordinate grids at the FPN feature resolution.
@@ -375,7 +385,8 @@ class FPNRFR(nn.Module):
         return up_flow.reshape(N, 2, 8 * H, 8 * W)
 
     def forward(self, image1, image2, roi_texture_map=None,
-                iters=12, flow_init=None, upsample=True, test_mode=False):
+                iters=12, flow_init=None, upsample=True, test_mode=False,
+                pyramid1=None, pyramid2=None):
         """
         Parameters
         ----------
@@ -384,6 +395,13 @@ class FPNRFR(nn.Module):
             ``self.vgg``/``self.fpn`` (internally ImageNet-normalised) to get
             FPN level p4 for the correlation volume and context split, and
             used as-is for the photometric error term in the init gate.
+        pyramid1, pyramid2 : list[torch.Tensor] or None
+            Precomputed ``[p1..p5]`` for each frame, from ``compute_pyramid``.
+            Optional: when None this module runs its own VGG+FPN pass, which is
+            what Part 1 does (standalone RFR, no synthesis path exists yet).
+            The synthesis path passes them in so PIPELINE.md's single shared
+            FPN pass per frame feeds both Stage 9 here and Stage 13's splatting
+            (which needs p1-p4) instead of paying for a second pass.
         roi_texture_map : np.ndarray or torch.Tensor or None
             Stage 8 output, ``(H, W)`` in (0, 1).  Resized internally to the p4
             resolution.  ``None`` keeps the module runnable before Stage 8 is
@@ -442,8 +460,9 @@ class FPNRFR(nn.Module):
                 RuntimeWarning, stacklevel=2,
             )
         H, W = image1.size()[2:4]
-        p4_0 = self._p4(image1)
-        p4_1 = self._p4(image2)
+        # p4 is index 3 of [p1..p5]. Reuse the caller's pyramid when given.
+        p4_0 = (pyramid1 if pyramid1 is not None else self.compute_pyramid(image1))[3]
+        p4_1 = (pyramid2 if pyramid2 is not None else self.compute_pyramid(image2))[3]
         h8, w8 = p4_0.shape[-2:]
 
         # ── ROI texture map -> (N, 1, h8, w8) ───────────────────────────────

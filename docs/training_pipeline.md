@@ -23,9 +23,16 @@ AnimeInterp(nn.Module)
 │                                     #   (once, pre-loop), and a separate per-iteration
 │                                     #   sigmoid gate scaling every ConvGRU flow delta
 │                                     #   (all T refinement steps) -- see FPN_RFR_INTEGRATION.md
-├── feat_ext: FeatureExtractor()     # for warping (separate from fpn -- not shared)
+├── (warping features)               # NOT a separate extractor: PIPELINE.md Stage 4
+│                                     #   specifies ONE VGG+FPN pass per frame, shared
+│                                     #   between Stage 9 (flownet, p4) and Stage 13
+│                                     #   (splatting, p1-p4). Call
+│                                     #   flownet.compute_pyramid(frame) once per frame
+│                                     #   and pass the result into flownet.forward via
+│                                     #   pyramid1/pyramid2 rather than re-running it.
 ├── fwarp: ForwardWarp('summation')  # softsplat-based forward warping
-└── synnet: GridNet(6, 64, 128, 96*2, 3)  # synthesis
+└── synnet: GridNet(6, 512, 512, 512, 3)  # synthesis -- 512 = concat(warp_0to1,
+                                      #   warp_1to0) at 256ch each, per p2/p3/p4 level
 ```
 
 SGM: no learnable parameters at any stage. Not a persistent trained module. Only produces
