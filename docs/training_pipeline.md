@@ -18,7 +18,11 @@ AnimeInterp(nn.Module)
 │   ├── fpn: FPN(out_channels=256)   # nested submodule -- NOT loaded/saved separately
 │   ├── extractor / corr / update    # RFR internals (BasicEncoder replaced by fpn output,
 │                                     #   CorrBlock, SepConvGRU)
-│   └── roi_map input path           # Gabor ROI map concatenated into ConvGRU init path
+│   └── roi_map input path           # Gabor ROI map used at two points: concatenated
+│                                     #   into ErrorAttention's coarse-flow init gate
+│                                     #   (once, pre-loop), and a separate per-iteration
+│                                     #   sigmoid gate scaling every ConvGRU flow delta
+│                                     #   (all T refinement steps) -- see FPN_RFR_INTEGRATION.md
 ├── feat_ext: FeatureExtractor()     # for warping (separate from fpn -- not shared)
 ├── fwarp: ForwardWarp('summation')  # softsplat-based forward warping
 └── synnet: GridNet(6, 64, 128, 96*2, 3)  # synthesis

@@ -2,7 +2,7 @@
 
 Reference doc consolidating the architectural decisions for replacing AnimeInterp's
 RFR feature extraction step with the FPN connector. Use this as ground truth when
-implementing `models/pyramid_rfr/`.
+implementing `models/fpn_rfr/`.
 
 ## Paper claim being implemented
 
@@ -159,5 +159,7 @@ exists in the reference implementation at all.
       requires no modification for the correlation-feature path
 - [ ] Confirm in `rfr_new.py` whether a separate context-encoder path exists and
       whether FPN needs to replace it too
-- [ ] ROI texture map concatenation point (at coarse-flow-derived initialization) —
-      not yet traced in code, separate from the FPN question entirely
+- [x] ROI texture map concatenation point — implemented at coarse-flow-derived
+      initialization as specified, **plus** a second, thesis-unspecified
+      per-iteration gate added on top. See "ROI texture map: two injection
+      points" below.

@@ -36,6 +36,13 @@ Channel widths:  AnimeInterp instantiates `fnet` with output_dim=256, and the
 context split is [hidden_dim=128, context_dim=128] = 256.  FPN p4 is also 256ch,
 so both the correlation path and the context path take p4 with no projection
 layer anywhere.
+
+VGG-19 + FPN are nested inside this module (`self.vgg`, `self.fpn`) rather
+than run by the caller — `forward()` takes raw ``[0, 255]`` frames and derives
+p4 itself.  That way `state_dict()` captures the FPN's lateral1-5/out1-5
+weights the way docs/training_pipeline.md's checkpointing rule assumes ("one
+file per checkpoint, always"), instead of them living outside this module and
+going unsaved.
 """
 
 import warnings
@@ -47,6 +54,8 @@ import torch.nn.functional as F
 from .update import BasicUpdateBlock
 from .corr import CorrBlock
 from .utils import coords_grid, upflow8
+from models.sw_sgm.fpn_connector import FPN
+from models.sw_sgm.shared_vgg import createSharedVGG19
 
 try:
     autocast = torch.amp.autocast
@@ -165,11 +174,15 @@ def roi_to_tensor(roi_texture_map, size, device, dtype=torch.float32):
 
 
 class FPNRFR(nn.Module):
-    """AnimeInterp RFR taking FPN features and the ROI texture map.
+    """AnimeInterp RFR taking raw frames and the ROI texture map.
 
     Differences from `rfr_new.RFR`:
 
-    - No ``self.fnet``.  Feature maps arrive as arguments (FPN p4 per frame).
+    - ``self.fnet`` (``BasicEncoder``) is replaced by ``self.vgg`` + ``self.fpn``,
+      nested here rather than injected by the caller — so ``state_dict()``
+      captures the FPN weights the way docs/training_pipeline.md's
+      checkpointing rule assumes, and Part 1's dataloader only has to hand
+      over raw augmented images, not precomputed features.
     - ``ErrorAttention`` widened 6 -> 7 channels for the ROI concat.
     - The attention-gated initialization is actually forwarded into the
       refinement loop.  In the baseline it was computed into a local named
@@ -218,6 +231,22 @@ class FPNRFR(nn.Module):
 
         self.hidden_dim = hidden_dim
         self.context_dim = context_dim
+
+        # Stage 4: VGG-19 (frozen, ImageNet weights) + FPN (trainable this
+        # phase). Nested so the FPN's lateral1-5/out1-5 weights live inside
+        # this module's state_dict, per docs/training_pipeline.md's
+        # checkpointing rule -- not injected by the caller.
+        self.vgg = createSharedVGG19()
+        self.fpn = FPN(out_channels=256)
+        # ImageNet stats, same convention as sw_sgm/sgm.py's VGG feed. Buffers
+        # so they move with .to(device); not persistent since they're a fixed
+        # constant, not learned state worth carrying in a checkpoint.
+        self.register_buffer('_vgg_mean',
+                             torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1),
+                             persistent=False)
+        self.register_buffer('_vgg_std',
+                             torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1),
+                             persistent=False)
 
         # 3 (im18) + 1 (photometric error) + 2 (coarse flow) + 1 (ROI texture)
         self.attention2 = ErrorAttention(7, 1)
@@ -306,6 +335,20 @@ class FPNRFR(nn.Module):
             out.append((float(lvl), float(self.roi_gate_fn(roi).mean())))
         return out
 
+    def _p4(self, image_255):
+        """FPN level p4 for one frame.
+
+        Images arrive as float32 in [0, 255] (see ``forward``'s docstring);
+        VGG-19 needs ImageNet-normalised [0, 1] input, so that conversion
+        happens here rather than in the dataloader, which also feeds these
+        same [0, 255] tensors to the correlation volume and photometric error
+        term untouched.
+        """
+        x = (image_255 / 255.0 - self._vgg_mean) / self._vgg_std
+        c1, c2, c3, c4, c5 = self.vgg(x)
+        _, _, _, p4, _ = self.fpn([c1, c2, c3, c4, c5])
+        return p4
+
     def initialize_flow(self, fmap):
         """Coordinate grids at the FPN feature resolution.
 
@@ -331,17 +374,16 @@ class FPNRFR(nn.Module):
         up_flow = up_flow.permute(0, 1, 4, 2, 5, 3)
         return up_flow.reshape(N, 2, 8 * H, 8 * W)
 
-    def forward(self, image1, image2, p4_0, p4_1, roi_texture_map=None,
+    def forward(self, image1, image2, roi_texture_map=None,
                 iters=12, flow_init=None, upsample=True, test_mode=False):
         """
         Parameters
         ----------
         image1, image2 : torch.Tensor
-            ``(N, 3, H, W)``.  Only used for the photometric error term in the
-            init gate — features come from the FPN, not from these.
-        p4_0, p4_1 : torch.Tensor
-            FPN level p4 per frame, ``(N, 256, H/8, W/8)``.  p4_0 feeds both the
-            correlation volume and the context split.
+            ``(N, 3, H, W)``, float32 in [0, 255].  Used two ways: run through
+            ``self.vgg``/``self.fpn`` (internally ImageNet-normalised) to get
+            FPN level p4 for the correlation volume and context split, and
+            used as-is for the photometric error term in the init gate.
         roi_texture_map : np.ndarray or torch.Tensor or None
             Stage 8 output, ``(H, W)`` in (0, 1).  Resized internally to the p4
             resolution.  ``None`` keeps the module runnable before Stage 8 is
@@ -400,6 +442,8 @@ class FPNRFR(nn.Module):
                 RuntimeWarning, stacklevel=2,
             )
         H, W = image1.size()[2:4]
+        p4_0 = self._p4(image1)
+        p4_1 = self._p4(image2)
         h8, w8 = p4_0.shape[-2:]
 
         # ── ROI texture map -> (N, 1, h8, w8) ───────────────────────────────
@@ -514,7 +558,8 @@ class FPNRFR(nn.Module):
         hdim = self.hidden_dim
         cdim = self.context_dim
 
-        corr_fn = CorrBlock(fmap1, fmap2, radius=self.args.corr_radius)
+        corr_fn = CorrBlock(fmap1, fmap2, num_levels=self.args.corr_levels,
+                           radius=self.args.corr_radius)
 
         # ── Context path ────────────────────────────────────────────────────
         # AnimeInterp's dedicated self.cnet is commented out; it reuses fnet on
