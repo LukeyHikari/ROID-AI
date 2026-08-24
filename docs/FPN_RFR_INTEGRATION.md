@@ -149,6 +149,49 @@ uses of `extractor.py`?
 and `net`/`inp` split actually happens, and confirm whether a second encoder pass
 exists in the reference implementation at all.
 
+## ROI texture map: two injection points, not one
+
+The paper claim at the top of this doc says the ROI map "is concatenated with
+the initialization derived from the coarse flow" — one injection point.
+`models/fpn_rfr/fpn_rfr.py` implements that, plus a second mechanism added on
+top of it. Both are real, both are load-bearing; this section is the record
+that the second one exists, since neither the paper claim nor
+`docs/training_pipeline.md`'s original model-tree comment named it.
+
+**1. Init concat (thesis-specified).** The ROI map is one of four channels
+stacked into `ErrorAttention`'s input (`im18` + `error21` + `flow_init_resize`
++ `roi`, 7ch). `ErrorAttention` is a general learned 3-layer conv net; its
+output gates `flow_init_resize` **once**, before the refinement loop starts.
+ROI's influence here is indirect — mixed in alongside three other signals, a
+network free to learn to discount it.
+
+**2. Per-iteration gate (added on top, `roi_gate_fn`).** Separate mechanism:
+`delta_flow = delta_flow * roi_gate` inside the loop, applied at **every** one
+of the `iters` (T) refinement steps, not just the start. `roi_gate =
+sigmoid(a*roi + b + conv(roi))`, with `a`/`b` learnable and the conv
+zero-initialised so the gate starts as a plain pointwise sigmoid and the conv
+learns spatial corrections on top. The affine `a*roi + b` term makes the gate
+monotonic in the ROI map *by construction* — unlike the init concat, this one
+structurally cannot be learned away to a no-op.
+
+**Why both exist:** gating the init alone does nothing to bound residual
+accumulation *inside* the loop, which is where flow divergence in
+low-texture regions actually occurs — after step 0, the ConvGRU has no ROI
+awareness of its own and is free to drift arbitrarily far from the gated
+starting point over the remaining T-1 iterations. The per-iteration gate
+re-applies the signal at every step to prevent that.
+
+**Ablation switches:** `use_roi_init` (toggles #1), `use_roi_gate` (toggles
+#2), `use_gated_init` (toggles whether #1's output actually reaches the loop
+vs. baseline's behavior of computing it and discarding it). All three default
+True (full FPN+ROI config); all three False plus `roi_texture_map=None` is
+the closest reproduction of baseline AnimeInterp RFR this module can produce.
+
+**Verification:** `FPNRFR.roi_gate_response()` sweeps uniform ROI levels
+through the gate on a trained checkpoint and reports the mean response — a
+flat response means the ROI signal was ignored in practice; a rising one
+means it's doing what it's supposed to. Cheap enough to log every epoch.
+
 ## Summary checklist for implementation
 
 - [x] Bypass `extractor.py` entirely (`BasicEncoder`, `BasicEncoder1`, `SmallEncoder`,
