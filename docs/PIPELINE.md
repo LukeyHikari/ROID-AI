@@ -120,7 +120,7 @@ once the package exists.
 
 ### Stage 11 — ROI Fusion
 - **Input:** `roi_texture_map` (Stage 8), `roi_motion_map` (Stage 10)
-- **Process:** `fused_roi_map = α * roi_motion_map + (1 - α) * roi_texture_map`, with **α = 0.4** (weights motion more heavily; must remain a tunable constant, not hardcoded inline)
+- **Process:** `fused_roi_map = α * roi_texture_map + (1 - α) * roi_motion_map`, with **α = 0.4** (α multiplies *texture*, so motion gets the larger (1-α)=0.6 share, weighting motion more heavily as intended; must remain a tunable constant, not hardcoded inline)
 - **Output:** `fused_roi_map` — `(1, H, W)`
 - **Status:** ❌ Not implemented. File: `models/roi/roi_fusion.py`.
 - **Downstream use:** this fused map is what "concentrates geometric deformation in motion-complex regions" — it is expected to weight/gate the DCNv2 deformable convolutions in Stage 14, not just be a diagnostic output. Confirm exact injection point (offset modulation vs. feature gating) when implementing Stage 14.
