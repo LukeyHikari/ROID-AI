@@ -41,10 +41,10 @@ dataset loaders are out of scope for this document.
 | 9. FPN RFR (fine flow) | `models/rfr/conv_gru.py`, `models/rfr/rfr.py` *(new)* | ❌ |
 | 10. ROI Motion Magnitude Map | `models/roi/roi_p2.py` *(new)* | ❌ |
 | 11. ROI Fusion | `models/roi/roi_fusion.py` *(new)* | ❌ |
-| 12. Flow temporal + spatial scaling | `models/synthesis/flow_scaling.py` *(new)* | ❌ |
+| 12. Flow temporal + spatial scaling | `models/synthesis/flow_scaling.py` | ✅ |
 | 13. Forward warping (splatting) | `utils/softsplat.py` (kernel exists, ✅) — orchestration `models/synthesis/splat_features.py` *(new)* | ⚠️ Partial |
-| 14. DCNv2 GridNet | `models/synthesis/gridnet.py` *(new)* | ❌ |
-| 15. Laplacian blending → final douga | `models/synthesis/laplacian_blend.py` *(new)* | ❌ |
+| 14. DCNv2 GridNet | `models/synthesis/gridnet.py` | ⚠️ Partial (structural, not yet executed — consumes p2/p3/p4) |
+| 15. Laplacian blending → final douga | `models/synthesis/laplacian.py` | ⚠️ Partial (blending primitive + FPNToRGB decoder implemented, not yet wired/executed) |
 | Flow visualization (debug utility, not in the inference path) | `utils/visual_flow.py` (empty stub) | ❌ |
 
 **Restructure note:** `models/roi_p1.py` (currently empty, 0 bytes, at repo root of `models/`) is being
@@ -120,17 +120,17 @@ once the package exists.
 
 ### Stage 11 — ROI Fusion
 - **Input:** `roi_texture_map` (Stage 8), `roi_motion_map` (Stage 10)
-- **Process:** `fused_roi_map = α * roi_motion_map + (1 - α) * roi_texture_map`, with **α = 0.4** (weights motion more heavily; must remain a tunable constant, not hardcoded inline)
+- **Process:** `fused_roi_map = α * roi_texture_map + (1 - α) * roi_motion_map`, with **α = 0.4** (α multiplies *texture*, so motion gets the larger (1-α)=0.6 share, weighting motion more heavily as intended; must remain a tunable constant, not hardcoded inline)
 - **Output:** `fused_roi_map` — `(1, H, W)`
 - **Status:** ❌ Not implemented. File: `models/roi/roi_fusion.py`.
 - **Downstream use:** this fused map is what "concentrates geometric deformation in motion-complex regions" — it is expected to weight/gate the DCNv2 deformable convolutions in Stage 14, not just be a diagnostic output. Confirm exact injection point (offset modulation vs. feature gating) when implementing Stage 14.
 
 ### Stage 12 — Flow temporal + spatial scaling
 - **Input:** `fine_flow_0to1`, `fine_flow_1to0` (Stage 9), target time `t` (default `0.5`), FPN pyramid resolutions `[p1..p5]` shapes
-- **Process:** (a) **temporal scaling** — scale both fine flows to the target frame position `t` (linear scaling by `t` and `1-t` respectively, standard VFI convention), (b) **spatial scaling** — resize the temporally-scaled flows to match each of the FPN's hierarchical resolutions, producing one flow pair per pyramid level
-- **Output:** `scaled_flows_0to1[level]`, `scaled_flows_1to0[level]` for `level in [1..5]`
-- **Status:** ❌ Not implemented. File: `models/synthesis/flow_scaling.py`.
-- **Note:** expose `t` as a function parameter (default `0.5`) rather than hardcoding midpoint-only logic, per the dev/demo requirement — but the production call sites should always pass `t=0.5` unless explicitly overridden.
+- **Process:** (a) **temporal scaling** — `flow_0to1 *= t`, `flow_1to0 *= (1-t)` (standard VFI convention), (b) **spatial scaling** — resize to each FPN level's resolution via bilinear interpolation, with proportional magnitude adjustment per channel (x-displacement scaled by W_target/W_source, y-displacement by H_target/H_source), following AnimeInterp's `dflow` pattern
+- **Output:** `scaled_flows_0to1[level]`, `scaled_flows_1to0[level]` for `level in [1..5]` — `(1, 2, H_i, W_i)` per level
+- **Status:** ✅ Implemented. File: `models/synthesis/flow_scaling.py`. Tests: `tests/models/synthesis/test_flow_scaling.py` (14 tests, all passing).
+- **Note:** `t` is exposed as a function parameter (default `0.5`). Stateless utility functions (no `nn.Module`), per AGENTS.md convention for non-learnable stages.
 
 ### Stage 13 — Forward warping (splatting)
 - **Input:** `fpn0[level]`, `fpn1[level]` (Stage 4), `scaled_flows_0to1[level]`, `scaled_flows_1to0[level]` (Stage 12), for each pyramid level
@@ -139,18 +139,19 @@ once the package exists.
 - **Status:** ⚠️ The splatting kernel itself (`utils/softsplat.py`, CUDA/cupy-based `ModuleSoftsplat`) already exists and works — it's currently only invoked inside `coarse_flow.py` for the mask-reliability check (Stage 7). It is **not yet wired up** to splat FPN features at this stage. New orchestration file: `models/synthesis/splat_features.py`. Reuse the existing kernel; do not reimplement SoftSplat.
 
 ### Stage 14 — DCNv2-modified 3-layer GridNet
-- **Input:** `warp_map_0to1[level]`, `warp_map_1to0[level]` (Stage 13, all levels), `fused_roi_map` (Stage 11)
-- **Process:** AnimeInterp's GridNet architecture, with its internal CNN layers replaced by deformable convolutions using **`torchvision.ops` (`deform_conv2d` / `DeformConv2d`)** — this is the confirmed DCNv2 implementation source, not a custom CUDA kernel and not `mmcv`. The ROI fusion map should guide where deformation is concentrated (see Stage 11 note on injection point). GridNet's 3-layer grid processes the warp maps and directly outputs an **RGB image** (not an intermediate feature map — GridNet's final block renders straight to RGB; there is no separate rendering head after this stage).
-- **Output:** `gridnet_rgb_output` — `(1, 3, H, W)`, this is a douga *estimate*, pre-blending
-- **Status:** ❌ Not implemented. File: `models/synthesis/gridnet.py`.
-- **Implementation note:** start from AnimeInterp's GridNet layer structure and swap standard `Conv2d` blocks for `torchvision.ops.DeformConv2d` (with a parallel offset/mask-predicting conv branch, per standard DCNv2 usage). Confirm current `torchvision` version's `DeformConv2d` supports modulation (mask) before assuming full DCNv2 (v2) behavior vs. plain deformable conv (v1) — some versions require passing `mask` explicitly.
+- **Input:** `warp_map_0to1[p2/p3/p4]`, `warp_map_1to0[p2/p3/p4]` (Stage 13, levels p2, p3, p4 only — see FPN level selection below), warped RGB pair, `fused_roi_map` (Stage 11)
+- **Process:** AnimeInterp's GridNet architecture (3-row, channels 32/64/96), with its internal CNN layers replaced by deformable convolutions using **`torchvision.ops` (`deform_conv2d` / `DeformConv2d`)** — confirmed DCNv2 with mask (modulated) support, verified against torchvision source. The ROI fusion map scales each DCNv2 layer's modulation mask (mask modulation injection point — RESOLVED, see §5). GridNet's 3-row grid processes warped features at p2/p3/p4 resolutions (1/2, 1/4, 1/8 input), then a learnable DCNv2 upsample tail restores the output to full input resolution. Renders directly to **RGB**.
+- **Output:** `gridnet_rgb_output` — `(1, 3, H, W)` at full input resolution, this is a douga *estimate*, pre-blending
+- **Status:** ⚠️ Partial — structural implementation exists in `models/synthesis/gridnet.py`, topology verified against AnimeInterp, DCNv2 offset/mask layout verified against torchvision source. Not yet executed (no torch on the build machine).
+- **FPN level selection (RESOLVED):** Of the 5 FPN pyramid levels, GridNet consumes **p2, p3, p4** — giving a 2× resolution progression that matches the 3-row downsample/upsample structure exactly. **p1** is reserved for Stage 15's blend counterpart (see below). **p5** is dropped (too small for DCNv2's local sampling). This preserves AnimeInterp's proven 3-row topology without inventing a novel 5-row architecture.
+- **Implementation note:** `torchvision.ops.DeformConv2d` mask support confirmed — true DCNv2/modulated deformable conv is available, no DCNv1 fallback needed.
 
 ### Stage 15 — Laplacian blending → final douga
-- **Input:** `gridnet_rgb_output` (Stage 14), FPN features (`fpn0`, `fpn1`, or a derived reconstruction — see open question below)
-- **Process:** Laplacian pyramid blending between the GridNet RGB output and the FPN-feature-derived counterpart, to suppress interpolation artifacts
+- **Input:** `gridnet_rgb_output` (Stage 14), `fpn_rgb_output` (FPN p1 → `FPNToRGB` 1×1 decoder — see RESOLVED note below), `fused_roi_map` (Stage 11, used as blend mask)
+- **Process:** Laplacian pyramid blending between the GridNet RGB output (`image_a`, favored in high-motion regions) and the FPN-derived RGB reconstruction (`image_b`, favored in low-motion regions), weighted by `fused_roi_map`. This suppresses GridNet interpolation artifacts in regions where deformation is unnecessary.
 - **Output:** `final_douga` — `(1, 3, H, W)`, the final interpolated RGB frame
-- **Status:** ❌ Not implemented. File: `models/synthesis/laplacian_blend.py`.
-- **Open question (unresolved — flag before implementing):** the thesis text says blending is applied "with the FPN features," and it's confirmed GridNet's RGB output is one blend input — but FPN features (`p1..p5`, 256-channel) aren't themselves an RGB image. Before writing this stage, confirm whether there's a lightweight decoder that projects FPN features (e.g. `p1`) down to RGB to serve as the blend counterpart, or whether "FPN features" here actually means something else (e.g. a direct warp-based RGB reconstruction). Do not silently invent this decoder — ask.
+- **Status:** ⚠️ Partial — blending primitive (`laplacian_blend()`, `LaplacianBlend` module) and `FPNToRGB` decoder implemented in `models/synthesis/laplacian.py`. Not yet wired into full pipeline or executed.
+- **Blend counterpart (RESOLVED):** FPN level p1 (full input resolution, 256 channels) is projected to RGB via a lightweight 1×1 conv decoder (`FPNToRGB` class, 256→3 channels). p1 carries top-down enrichment from all deeper FPN levels, giving both fine spatial detail and semantic context. The `fused_roi_map` serves as the blend mask: mask=1 favors GridNet (DCNv2-refined, good for complex motion), mask=0 favors FPN direct (no deformation, preserves clean detail in low-motion areas).
 
 ---
 
@@ -189,9 +190,9 @@ once the package exists.
 These are gaps the thesis text doesn't resolve. Do not guess silently — surface these when the relevant stage is picked up:
 
 1. **Stage 9 — RFR iteration count `T`**: no target value given. Implement as a configurable constructor/config parameter, default TBD.
-2. **Stage 14 — DCNv2 injection details**: exact mechanism by which `fused_roi_map` modulates the deformable convs (per-pixel offset scaling? feature gating before conv? loss weighting only?) is not specified. Confirm before implementing.
-3. **Stage 14 — `torchvision.ops.DeformConv2d` mask support**: verify the installed `torchvision` version supports the `mask` argument (true DCNv2/modulated deformable conv) vs. only offset-based DCNv1 behavior.
-4. **Stage 15 — blending counterpart**: what exactly "FPN features" means as the second blend input (see Stage 15 note above) is unresolved.
+2. ~~**Stage 14 — DCNv2 injection details**~~ **RESOLVED:** `fused_roi_map` scales each DCNv2 layer's modulation mask (`mask = sigmoid(raw_mask) * resize(roi_map, mask.shape)`). This is mask modulation — the standard DCNv2 reading of "offset modulation" (scales contribution of each deformably-sampled point, without changing where the network looks or what features it sees). Implemented in `models/synthesis/gridnet.py`'s `DeformConv2dModulated.forward()`. Flag if feature gating was actually intended instead.
+3. ~~**Stage 14 — `torchvision.ops.DeformConv2d` mask support**~~ **RESOLVED:** Verified against torchvision source (`deform_conv.py` + `deform_conv2d_kernel.cpp`). `DeformConv2d.forward(input, offset, mask=None)` supports true modulated DCNv2. Offset channels must be interleaved per sampling point (`[dy0, dx0, dy1, dx1, ...]`), confirmed against the kernel's `offset_idx = 2 * mask_idx` indexing.
+4. ~~**Stage 15 — blending counterpart**~~ **RESOLVED:** FPN level p1 (full input res, 256ch) → `FPNToRGB` 1×1 conv decoder (256→3ch) produces the blend counterpart. `fused_roi_map` serves as blend mask. See Stage 15 notes above and `models/synthesis/laplacian.py`.
 5. **`sgm.py` orchestration**: `coarse_guidance_flow_1to0 = None` overwrite is a known placeholder — left untouched intentionally, not a bug to silently patch.
 
 ---

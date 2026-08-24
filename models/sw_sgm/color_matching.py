@@ -37,12 +37,13 @@ def get_centroids(label_map0, label_map1, use_gpu):
     return out
 
 def get_matching_degree_matrix(label_map0, label_map1, affinity_metric0, affinity_metric1, centroid0_X, centroid0_Y,
-                                    centroid1_X, centroid1_Y, superpixel_count0, superpixel_count1):
+                                    centroid1_X, centroid1_Y, superpixel_count0, superpixel_count1,
+                                    chunk_size=150):
+    # chunk_size: max number of K0 rows processed per batch. Lower this if
+    # you still OOM on a particular triplet, raise it for more speed on
+    # triplets with low piece counts where the full matrix would fit fine.
 
     device = affinity_metric0.device
-
-    color_piece_count0 = superpixel_count0
-    color_piece_count1 = superpixel_count1
 
     lH, lW = label_map0.shape
     maxDistance = np.linalg.norm([lH, lW])
@@ -50,36 +51,39 @@ def get_matching_degree_matrix(label_map0, label_map1, affinity_metric0, affinit
     label_num0 = len(np.unique(label_map0))
     label_num1 = len(np.unique(label_map1))
 
-    # ── Base similarity: sum_n min(a0[n,x], a1[n,y]) for every (x,y) pair ──
-    # affinity_metric0: (N, K0), affinity_metric1: (N, K1)
-    # Broadcast to (N, K0, K1), take elementwise min, sum over N -> (K0, K1)
-    a0 = affinity_metric0.unsqueeze(2)  # (N, K0, 1)
-    a1 = affinity_metric1.unsqueeze(1)  # (N, 1, K1)
-    matching_degree_matrix = torch.minimum(a0, a1).sum(dim=0)  # (K0, K1)
-
-    # ── Size penalty (vectorized outer ratio) ──────────────────────────────
     counts0 = torch.as_tensor(superpixel_count0, dtype=torch.float32, device=device)  # (K0,)
     counts1 = torch.as_tensor(superpixel_count1, dtype=torch.float32, device=device)  # (K1,)
 
-    ratio_a = counts0[:, None] / counts1[None, :]  # num0/num1
-    ratio_b = counts1[None, :] / counts0[:, None]  # num1/num0
-    size_difference = torch.maximum(ratio_a, ratio_b)  # (K0, K1)
-
-    size_mask = size_difference > 3
-    matching_degree_matrix = matching_degree_matrix - size_mask.float() * (size_difference / 20)
-
-    # ── Distance penalty (vectorized outer distance) ───────────────────────
     cx0 = torch.as_tensor(centroid0_X, dtype=torch.float32, device=device)
     cy0 = torch.as_tensor(centroid0_Y, dtype=torch.float32, device=device)
     cx1 = torch.as_tensor(centroid1_X, dtype=torch.float32, device=device)
     cy1 = torch.as_tensor(centroid1_Y, dtype=torch.float32, device=device)
 
-    dx = cx0[:, None] - cx1[None, :]
-    dy = cy0[:, None] - cy1[None, :]
-    distance = torch.sqrt(dx**2 + dy**2) / maxDistance  # (K0, K1)
+    matching_degree_matrix = torch.zeros(label_num0, label_num1, device=device)
 
-    dist_mask = distance > 0.14
-    matching_degree_matrix = matching_degree_matrix - dist_mask.float() * (distance / 5)
+    # ── Process K0 in chunks so we never build the full (N, K0, K1) tensor ──
+    for start in range(0, label_num0, chunk_size):
+        end = min(start + chunk_size, label_num0)
+
+        a0_chunk = affinity_metric0[:, start:end].unsqueeze(2)   # (N, chunk, 1)
+        a1 = affinity_metric1.unsqueeze(1)                        # (N, 1, K1)
+        sim_chunk = torch.minimum(a0_chunk, a1).sum(dim=0)        # (chunk, K1)
+
+        # Size penalty for this chunk
+        ratio_a = counts0[start:end, None] / counts1[None, :]
+        ratio_b = counts1[None, :] / counts0[start:end, None]
+        size_difference = torch.maximum(ratio_a, ratio_b)
+        size_mask = size_difference > 3
+        sim_chunk = sim_chunk - size_mask.float() * (size_difference / 20)
+
+        # Distance penalty for this chunk
+        dx = cx0[start:end, None] - cx1[None, :]
+        dy = cy0[start:end, None] - cy1[None, :]
+        distance = torch.sqrt(dx**2 + dy**2) / maxDistance
+        dist_mask = distance > 0.14
+        sim_chunk = sim_chunk - dist_mask.float() * (distance / 5)
+
+        matching_degree_matrix[start:end, :] = sim_chunk
 
     return matching_degree_matrix
 
