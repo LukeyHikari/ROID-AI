@@ -129,7 +129,7 @@ self.convc1 = nn.Conv2d(cor_planes, 256, 1, padding=0)  # BasicMotionEncoder
   `Conv2d` input dims trace back to the feature extractor's channel width.
 - **No projection layer, no channel-bridging fix required anywhere in this file.**
 
-## Open item: separate context-encoder path (unresolved)
+## Separate context-encoder path (RESOLVED)
 
 `BasicUpdateBlock.forward(self, net, inp, corr, flow, ...)` takes a `net`/`inp` pair
 that — in typical RAFT-derived architectures — comes from a **second, separate**
@@ -137,17 +137,18 @@ encoder pass run on `I0` alone (context network), split via `torch.split` into a
 hidden-state init (`net`) and context features (`inp`). This is architecturally
 distinct from the `fmap0`/`fmap1` pair that feeds `CorrBlock`.
 
-**Unresolved question:** does the FPN replace *only* the correlation-feature encoder
-(leaving this context network as untouched `BasicEncoder`), or does it replace *both*
-uses of `extractor.py`?
+**Resolution: there is no second encoder pass.** AnimeInterp's dedicated
+`self.cnet` is commented out in `rfr_new.py`; it reuses `fnet`'s output on `image1`
+for the context split (`rfr_new.py:186`). So baseline itself has only one encoder
+pass, and the question of "does FPN replace one or both" does not arise — there is
+only one to replace.
 
-- If context-path stays as baseline `BasicEncoder`: no further changes needed anywhere.
-- If FPN also replaces the context path: `inp`'s expected channel width needs updating
-  to match whatever FPN-derived context tensor is used instead.
-
-**Next step:** inspect `rfr_model/rfr_new.py` to find where the context-encoder call
-and `net`/`inp` split actually happens, and confirm whether a second encoder pass
-exists in the reference implementation at all.
+`models/fpn_rfr/fpn_rfr.py` follows that exactly: `forward_pred` splits `fmap1`
+(FPN p4 of frame 0) into `net`/`inp` via `torch.split(fmap1, [hdim, cdim], dim=1)`.
+No channel-width change is needed — p4 is 256ch and the split is
+`[hidden_dim=128, context_dim=128]` = 256, which is also what AnimeInterp's `fnet`
+emitted (`output_dim=256`). Both the correlation path and the context path take p4
+with no projection layer anywhere.
 
 ## ROI texture map: two injection points, not one
 
@@ -192,6 +193,64 @@ through the gate on a trained checkpoint and reports the mean response — a
 flat response means the ROI signal was ignored in practice; a rising one
 means it's doing what it's supposed to. Cheap enough to log every epoch.
 
+### Why the per-iteration gate exists: `docs/upstream_flow_issue_report.md`
+
+The gate is not a speculative improvement. It is the response to a filed
+downstream issue, and that report is its empirical justification.
+
+**The reported failure.** The Stage 10 (ROI motion map) team observed a
+dominant false hotspot over a dark-mane-on-black-background region — no
+visible motion, no texture. Stage 7's coarse flow was clean there (mean
+0.98px, median 0.00px). The fine flow out of the RFR read **149.45px mean,
+433.96px max** — a ~152x amplification of a near-zero initialization. In a
+textured region of the same frames, refinement was a sane 9.24 -> 21.58px.
+The RFR was working in textured regions and diverging catastrophically in
+textureless ones.
+
+**Provenance:** that fine flow came from baseline AnimeInterp's RFR, not from
+this module — at the time of filing, Stage 9 was still unimplemented. Baseline
+has no ROI signal at any point: its `ErrorAttention` takes 6 channels (im18 +
+photometric error + coarse flow, no texture channel), and nothing gates the
+residual inside the refinement loop. With `FlowHead` emitting raw unbounded
+conv output (`conv2(relu(conv1(x)))` — no tanh, no clamp; confirmed in
+`update.py`), residuals in an unconstrained region compound freely across all
+T iterations. The divergence is what that architecture predicts.
+
+**Why the init concat alone cannot fix it.** The reported failure is
+accumulation *across iterations*. `ErrorAttention` gates the coarse-flow
+initialization once, before the loop; iterations 1..T are left ungoverned. The
+concat is the thesis-specified injection point, but it is structurally the
+wrong instrument for this particular symptom. The per-iteration gate is the
+only one of the two mechanisms that can address it — which is also what the
+report independently recommends (its "Recommended Fix: Use the ROI Texture
+Map", plus complementary defense #1, per-iteration residual clamping).
+
+**Status: addressed by design, NOT yet verified.** No run in this repo
+demonstrates the hotspot is gone. The mechanism exists; the evidence does not.
+
+**Open concern — default gate strength may be insufficient.** At the
+shipped init (`roi_scale=4.0`, `roi_bias=-1.0`), `roi_gate_response()` gives:
+
+| ROI level | gate | reported 149.45px becomes |
+|---|---|---|
+| 0.05 (hotspot-like) | 0.310 | ~46.3px |
+| 0.50 | 0.731 | ~109.3px |
+| 0.95 | 0.943 | ~140.9px |
+
+A 3.2x suppression at the hotspot's texture level still leaves a dominant
+false hotspot in the motion map. What the affine term guarantees by
+construction is *monotonicity* — the gate tracks the ROI signal and cannot be
+learned away to a no-op. The *magnitude* of suppression is an empirical
+outcome: `roi_scale`/`roi_bias` are learnable, and a substantially more
+negative `roi_bias` would drive the gate toward 0 in low-texture regions, but
+nothing forces that.
+
+**Therefore:** log `roi_gate_response()` through Part 1 training and watch the
+low-ROI end. If it converges well below 0.31, the gate is doing the job. If it
+stays near init or flattens, this module has no fallback — the report's
+defense #1, a hard per-iteration clamp on `delta_flow`, is not implemented
+here and would need adding.
+
 ## Summary checklist for implementation
 
 - [x] Bypass `extractor.py` entirely (`BasicEncoder`, `BasicEncoder1`, `SmallEncoder`,
@@ -200,8 +259,10 @@ means it's doing what it's supposed to. Cheap enough to log every epoch.
       output — no shape or scale adjustment needed
 - [x] `update.py` (`SepConvGRU`, `BasicMotionEncoder`, `FlowHead`, `BasicUpdateBlock`)
       requires no modification for the correlation-feature path
-- [ ] Confirm in `rfr_new.py` whether a separate context-encoder path exists and
-      whether FPN needs to replace it too
+- [x] Confirm in `rfr_new.py` whether a separate context-encoder path exists and
+      whether FPN needs to replace it too — RESOLVED: no second encoder pass exists
+      in baseline (`cnet` commented out, reuses `fnet` on `image1`); this module
+      splits FPN p4 of frame 0 into `net`/`inp`, no projection needed
 - [x] ROI texture map concatenation point — implemented at coarse-flow-derived
       initialization as specified, **plus** a second, thesis-unspecified
       per-iteration gate added on top. See "ROI texture map: two injection

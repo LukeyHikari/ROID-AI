@@ -8,8 +8,13 @@ Two functional changes vs. the original:
    interleaved per sampling point ([dy0, dx0, dy1, dx1, ...]) to match
    torchvision's kernel layout.
 
-2. `fused_roi_map` (Stage 11) scales each DCNv2 layer's modulation mask:
-       mask = sigmoid(raw_mask) * resize(fused_roi_map, mask.shape)
+2. `fused_roi_map` (Stage 11) modulates BOTH DCNv2 controls, independently
+   switchable via `use_roi_offset` / `use_roi_mask`:
+       offset = offset * resize(fused_roi_map, ...)          # where to look
+       mask   = sigmoid(raw_mask) * resize(fused_roi_map, ...)  # how much it counts
+   Offsets implement "concentrate geometric deformation in motion-complex
+   regions" literally; the mask implements the "adjust computation strength"
+   half of the same intent. See `DeformConv2dModulated` for the full rationale.
 
 FPN level selection (RESOLVED):
   Stage 13 produces 5 FPN levels (p1..p5, 256ch each). This module
@@ -43,7 +48,33 @@ class DeformConv2dModulated(nn.Module):
     """A single DCNv2 (modulated deformable) convolution.
 
     Wraps `torchvision.ops.DeformConv2d` with its own offset/mask-predicting
-    branch. If `roi_map` is supplied, it scales the modulation mask.
+    branch. If `roi_map` is supplied it modulates BOTH of the layer's controls,
+    which are separate things:
+
+      offsets  WHERE the 9 sampling points look. Scaling these by the ROI map
+               pulls them back toward the regular 3x3 grid where ROI is low, so
+               the layer degrades to an ordinary convolution in still regions
+               and only deforms where there is motion. This is the thesis'
+               "concentrates geometric deformation in motion-complex regions"
+               read literally -- deformation IS the offsets.
+      mask     HOW MUCH each sampled point counts. Scaling these by the ROI map
+               turns the layer's contribution down where ROI is low. This is
+               the "adjust computation strength" half of the same intent.
+
+    The two are complementary, not alternatives: together they say "look around
+    less AND work less where nothing is moving". Each is independently
+    switchable so an ablation can report which half earns its place.
+
+    Known property (deliberate): `mask = sigmoid(raw) * roi` and `sigmoid <= 1`,
+    so the mask can never exceed `roi` -- a region at roi=0.05 is capped at 5%
+    no matter what training decides. Stage 15's Laplacian blend covers for this,
+    since the same fused ROI map routes those regions to the FPN-direct image
+    anyway. Left as-is rather than adding a floor.
+
+    Note both modulations are inert at initialization: `offset_mask_predictor`
+    is zero-init, so offsets start at 0 and `offset * roi` is still 0. They take
+    effect once the predictor has trained, which is also when there is any
+    deformation to modulate in the first place.
     """
 
     def __init__(
@@ -55,9 +86,13 @@ class DeformConv2dModulated(nn.Module):
         padding: int = 1,
         dilation: int = 1,
         bias: bool = True,
+        use_roi_offset: bool = True,
+        use_roi_mask: bool = True,
     ) -> None:
         super().__init__()
         self.kernel_size = kernel_size
+        self.use_roi_offset = use_roi_offset
+        self.use_roi_mask = use_roi_mask
 
         # 2 offset values (dy, dx) + 1 mask value per sampling point
         offset_mask_channels = 3 * kernel_size * kernel_size
@@ -99,8 +134,13 @@ class DeformConv2dModulated(nn.Module):
         mask = torch.sigmoid(raw[:, :, 2])
 
         if roi_map is not None:
+            # (B, 1, h, w) broadcasts over both the 2*k*k offset channels and
+            # the k*k mask channels.
             roi_resized = _resize_roi_map(roi_map, mask.shape[-2:])
-            mask = mask * roi_resized
+            if self.use_roi_offset:
+                offset = offset * roi_resized   # where to look
+            if self.use_roi_mask:
+                mask = mask * roi_resized       # how much it counts
 
         return self.deform_conv(x, offset, mask)
 
@@ -196,7 +236,22 @@ class GridNet(nn.Module):
         in_channels2: int,
         in_channels3: int,
         out_channels: int,
+        use_roi_offset: bool = True,
+        use_roi_mask: bool = True,
     ) -> None:
+        """
+        Ablation switches (both default to the full configuration):
+
+        use_roi_offset : bool
+            Scale each DCNv2 layer's sampling offsets by the fused ROI map --
+            deformation collapses toward a plain 3x3 grid where ROI is low.
+        use_roi_mask : bool
+            Scale each DCNv2 layer's modulation mask by the fused ROI map --
+            the layer's contribution is turned down where ROI is low.
+
+        Both False gives ordinary DCNv2 with no ROI guidance, which is the
+        baseline arm of the ablation. See `DeformConv2dModulated`.
+        """
         super().__init__()
 
         self.residual_model_head = ResidualBlockDCN(in_channels, 32, stride=1)
@@ -231,6 +286,13 @@ class GridNet(nn.Module):
 
         # Learnable upsample tail: p2 resolution (1/2 input) -> full input res
         self.upsample_tail = UpsampleBlockDCN(out_channels, out_channels)
+
+        # Set on every DCNv2 layer after construction rather than threaded
+        # through all three block classes -- same result, far less plumbing.
+        for module in self.modules():
+            if isinstance(module, DeformConv2dModulated):
+                module.use_roi_offset = use_roi_offset
+                module.use_roi_mask = use_roi_mask
 
     def forward(
         self,

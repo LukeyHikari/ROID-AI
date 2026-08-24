@@ -23,9 +23,24 @@ AnimeInterp(nn.Module)
 │                                     #   (once, pre-loop), and a separate per-iteration
 │                                     #   sigmoid gate scaling every ConvGRU flow delta
 │                                     #   (all T refinement steps) -- see FPN_RFR_INTEGRATION.md
-├── feat_ext: FeatureExtractor()     # for warping (separate from fpn -- not shared)
+├── feat_ext: FPN(out_channels=256)   # SEPARATE FPN head for warping -- own weights,
+│                                     #   NOT shared with flownet.fpn. Random init;
+│                                     #   TRAINED in Part 2 while flownet is frozen.
+│                                     #   Just an FPN instance -- no wrapper class.
+│                                     #   Emits p1-p4 for Stage 13 splatting.
+│                                     #   Shares only the FROZEN VGG-19 backbone:
+│                                     #     v = flownet.vgg_features(frame)   # 1 pass
+│                                     #     flownet.fpn(v) -> p4    (flow)
+│                                     #     feat_ext(v)    -> p1-p4 (synthesis)
+│                                     #   SharedVgg19 is frozen in every phase, so
+│                                     #   sharing it costs no gradient independence
+│                                     #   and avoids a second 20M-param VGG pass.
+│                                     #   Pass flownet.fpn's output into
+│                                     #   flownet.forward via pyramid1/pyramid2 so the
+│                                     #   flow head is not recomputed either.
 ├── fwarp: ForwardWarp('summation')  # softsplat-based forward warping
-└── synnet: GridNet(6, 64, 128, 96*2, 3)  # synthesis
+└── synnet: GridNet(6, 512, 512, 512, 3)  # synthesis -- 512 = concat(warp_0to1,
+                                      #   warp_1to0) at 256ch each, per p2/p3/p4 level
 ```
 
 SGM: no learnable parameters at any stage. Not a persistent trained module. Only produces
@@ -47,9 +62,30 @@ Dataloader order (all 3 stages): raw image pair -> RAFT spatial augmentation (sc
 before augmentation. Raw pre-augmentation image is discarded after augmentation -- do not feed
 both raw and augmented versions through the model.
 
-Trainable this phase: FPN (lateral1-5, out1-5), RFR's ConvGRU/refinement stack.
-`[SEE fpn_levels.md]` -- which of lateral1-5/out1-5 actually receive gradient depends on how many
-pyramid levels the RFR consumes; measured, only three do if it consumes `p4` alone. Open item.
+Trainable this phase `[CORRECTED -- see fpn_levels.md]`: RFR's ConvGRU/refinement stack, and
+**only `lateral4`, `lateral5`, `out4`** of the FPN -- not all of lateral1-5/out1-5, as this doc
+previously claimed.
+
+`models/fpn_rfr/` has landed and consumes `p4` alone. The FPN's top-down pathway runs downward
+(`p4 = out4(lateral4(c4) + upsample(lateral5(c5)))`), so a p4-only consumer touches exactly
+three of the ten convolutions. The other seven -- `lateral1-3`, `out1-3`, `out5` -- receive
+exactly zero gradient for the whole of Part 1 and stay at their random initialization. That is
+~2.3M of the FPN's 3.33M parameters. Measured two ways (direct backprop through `FPN`, and
+`report_dead_parameters()` on step 1 of a real run); see `fpn_levels.md` §2.
+
+Two consequences worth stating rather than discovering later:
+
+- **Those random weights are saved into every Part 1 checkpoint**, indistinguishable from
+  trained ones. Anything that later reads `p1`/`p2`/`p3`/`p5` off `rfr_stage_c.pth` gets noise,
+  silently.
+- **They are also computed and discarded every forward.** `FPN.forward` always builds all five
+  levels, so Part 1 pays full pyramid cost to use one level.
+
+Both are fixable by giving `FPN` a `levels=` argument and constructing the nested instance with
+`levels=(4,)`. **Do not do this yet** -- it is entangled with the unresolved Stage 13 feature-source
+question (`PIPELINE.md` §5 item 7). If the synthesis path ends up sharing this FPN, `p1`-`p4` are
+needed and pruning would have to be undone.
+
 Frozen this phase: VGG-19 backbone (already ImageNet-pretrained; set `requires_grad=False` on
 all its parameters and exclude from optimizer).
 
@@ -156,11 +192,11 @@ transform, not just repositioning of pixels).
 
 | Param | Value | Note |
 |---|---|---|
-| Epochs | 50 | not 100 (a reference script's value -- overridden) |
-| Batch size | 16 | not 3 (a reference script's value -- overridden, assumes stronger GPU) |
+| Epochs | 50 | the paper's value ("another 50 epochs"); a reference script used 100 |
+| Batch size | 16 | the paper's value ("batch size 16"); a reference script used 3 |
 | LR | constant 1e-6 | no scheduler |
 | Rescale | 960x540 | |
-| Crop | 384x384 | not 380x380 (paper's literal value -- overridden for divisibility by 8) |
+| Crop | 384x384 | **the one real deviation**: paper says 380x380, raised to 384 for divisibility by 8 |
 | Normalization | mean=[0.429, 0.431, 0.397], std=[1,1,1] | carried from Part 2, NOT reset to identity |
 | Optimizer | Adam, no weight decay | |
 | Loss | single L1 on final output | `F.l1_loss(output[0], IT)` |

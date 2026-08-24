@@ -37,12 +37,27 @@ context split is [hidden_dim=128, context_dim=128] = 256.  FPN p4 is also 256ch,
 so both the correlation path and the context path take p4 with no projection
 layer anywhere.
 
-VGG-19 + FPN are nested inside this module (`self.vgg`, `self.fpn`) rather
-than run by the caller — `forward()` takes raw ``[0, 255]`` frames and derives
-p4 itself.  That way `state_dict()` captures the FPN's lateral1-5/out1-5
-weights the way docs/training_pipeline.md's checkpointing rule assumes ("one
-file per checkpoint, always"), instead of them living outside this module and
-going unsaved.
+VGG-19 + FPN are nested inside this module (`self.vgg`, `self.fpn`) so that
+`state_dict()` captures the FPN's lateral1-5/out1-5 weights the way
+docs/training_pipeline.md's checkpointing rule assumes ("one file per
+checkpoint, always"), and so Part 1 can train a standalone RFR before any
+AnimeInterp wrapper exists.
+
+What is shared with the synthesis path is the BACKBONE ONLY.  Stage 13 splats
+a separate `feat_ext` head -- its own `FPN(out_channels=256)`, random-init and
+trained in Part 2 while this module is frozen -- NOT this module's `fpn`.
+Sharing the FPN head would leave Part 2's synthesis path with no trainable
+feature extractor, contradicting the paper's section 4.4.  But `SharedVgg19`
+never trains in any phase, so both heads read one frozen VGG pass:
+
+    v = flownet.vgg_features(frame)   # one pass, frozen
+    flownet.fpn(v) -> p4              # flow       (this module)
+    feat_ext(v)    -> p1-p4           # synthesis  (separate head)
+
+`compute_pyramid()` (= `fpn(vgg_features(x))`) and `forward()`'s optional
+`pyramid1`/`pyramid2` exist so the wrapper can build this module's own pyramid
+once and not have `forward` recompute it.  Part 1 passes nothing and this
+module runs the pass itself.
 """
 
 import warnings
@@ -267,8 +282,8 @@ class FPNRFR(nn.Module):
         # gate is perfectly free to drive itself to ~1 everywhere and zero out
         # the ROI input, which would leave the pipeline working and the
         # ROI-guidance claim unsupported, with nothing failing to reveal it.
-        self.roi_scale = nn.Parameter(torch.tensor(4.0))    # a  TUNABLE
-        self.roi_bias = nn.Parameter(torch.tensor(-1.0))    # b  TUNABLE
+        self.roi_scale = nn.Parameter(torch.tensor(8.0))    # a  TUNABLE
+        self.roi_bias = nn.Parameter(torch.tensor(-3.4))    # b  TUNABLE
         self.roi_conv = nn.Sequential(
             nn.Conv2d(1, 16, 3, padding=1),
             nn.ReLU(inplace=True),
@@ -286,10 +301,25 @@ class FPNRFR(nn.Module):
         # on.  A one-step delay, not a permanent stall — the usual trade for a
         # branch that starts as an exact no-op.
         #
-        # a=4, b=-1 gives roi 0.05 -> gate 0.31 and roi 0.95 -> gate 0.94
-        # before any training.  `a` is deliberately left unconstrained: its
-        # converged value is a reportable result.  Clearly positive supports
-        # the texture prior; near zero means the data disagrees with it.
+        # a=8, b=-3.4 gives, before any training:
+        #     roi 0.05 -> gate 0.047     roi 0.70 -> gate 0.900
+        #     roi 0.25 -> gate 0.198     roi 0.95 -> gate 0.985
+        #
+        # These replace an earlier a=4, b=-1, which gave 0.31 at roi=0.05 --
+        # only a 3.2x suppression.  Measured against the divergence in
+        # docs/upstream_flow_issue_report.md (149.45px mean over a textureless
+        # region, amplified from a ~1px coarse init), 0.31 would have left
+        # ~46px: still a dominant false hotspot in the Stage 10 motion map.
+        # The sharper curve leaves ~7px there while passing MORE signal in
+        # textured regions (0.985 vs 0.943 at roi=0.95), so it is a strictly
+        # better separation, not a trade.
+        #
+        # This is an INITIALIZATION, not a constraint -- both stay learnable.
+        # What the affine term guarantees is monotonicity; the magnitude of
+        # suppression is an empirical outcome.  `a` is deliberately left
+        # unconstrained: its converged value is a reportable result.  Clearly
+        # positive supports the texture prior; near zero means the data
+        # disagrees with it.  Log roi_gate_response() to watch it.
         nn.init.zeros_(self.roi_conv[2].weight)
         nn.init.zeros_(self.roi_conv[2].bias)
 
@@ -335,8 +365,14 @@ class FPNRFR(nn.Module):
             out.append((float(lvl), float(self.roi_gate_fn(roi).mean())))
         return out
 
-    def _p4(self, image_255):
-        """FPN level p4 for one frame.
+    def compute_pyramid(self, image_255):
+        """Full FPN pyramid ``[p1, p2, p3, p4, p5]`` for one frame.
+
+        Public because the synthesis path needs it: PIPELINE.md §Stage 4 has a
+        single FPN pass per frame feeding both Stage 9 (this module, p4 only)
+        and Stage 13 (splatting, p1-p4).  The caller runs this once per frame
+        and hands the result back into ``forward`` via ``pyramid1``/``pyramid2``
+        rather than paying for a second VGG+FPN pass.
 
         Images arrive as float32 in [0, 255] (see ``forward``'s docstring);
         VGG-19 needs ImageNet-normalised [0, 1] input, so that conversion
@@ -344,10 +380,25 @@ class FPNRFR(nn.Module):
         same [0, 255] tensors to the correlation volume and photometric error
         term untouched.
         """
+        return self.fpn(self.vgg_features(image_255))
+
+    def vgg_features(self, image_255):
+        """The 5 frozen VGG-19 stages for one frame, before any FPN head.
+
+        Public so the synthesis path can share this pass.  ``feat_ext`` is a
+        SECOND, independent ``FPN`` head (trained in Part 2, while this
+        module's own ``fpn`` is frozen) -- but it reads the same VGG stages,
+        because ``SharedVgg19`` is frozen in every phase and is therefore a
+        pure feature provider with nothing to duplicate.  One VGG pass per
+        frame, two FPN heads.  See docs/training_pipeline.md's module tree.
+
+        Images arrive float32 in [0, 255]; VGG-19 wants ImageNet-normalised
+        [0, 1], so that conversion lives here rather than in the dataloader,
+        which also feeds these same [0, 255] tensors to the correlation volume
+        and photometric error term untouched.
+        """
         x = (image_255 / 255.0 - self._vgg_mean) / self._vgg_std
-        c1, c2, c3, c4, c5 = self.vgg(x)
-        _, _, _, p4, _ = self.fpn([c1, c2, c3, c4, c5])
-        return p4
+        return list(self.vgg(x))
 
     def initialize_flow(self, fmap):
         """Coordinate grids at the FPN feature resolution.
@@ -375,7 +426,8 @@ class FPNRFR(nn.Module):
         return up_flow.reshape(N, 2, 8 * H, 8 * W)
 
     def forward(self, image1, image2, roi_texture_map=None,
-                iters=12, flow_init=None, upsample=True, test_mode=False):
+                iters=12, flow_init=None, upsample=True, test_mode=False,
+                pyramid1=None, pyramid2=None):
         """
         Parameters
         ----------
@@ -384,6 +436,13 @@ class FPNRFR(nn.Module):
             ``self.vgg``/``self.fpn`` (internally ImageNet-normalised) to get
             FPN level p4 for the correlation volume and context split, and
             used as-is for the photometric error term in the init gate.
+        pyramid1, pyramid2 : list[torch.Tensor] or None
+            Precomputed ``[p1..p5]`` for each frame, from ``compute_pyramid``.
+            Optional: when None this module runs its own VGG+FPN pass, which is
+            what Part 1 does (standalone RFR, no synthesis path exists yet).
+            The synthesis path passes them in so PIPELINE.md's single shared
+            FPN pass per frame feeds both Stage 9 here and Stage 13's splatting
+            (which needs p1-p4) instead of paying for a second pass.
         roi_texture_map : np.ndarray or torch.Tensor or None
             Stage 8 output, ``(H, W)`` in (0, 1).  Resized internally to the p4
             resolution.  ``None`` keeps the module runnable before Stage 8 is
@@ -401,13 +460,13 @@ class FPNRFR(nn.Module):
             ``roi_texture_map``, which accepts numpy because it has no baseline
             counterpart to stay faithful to.)
         iters : int
-            Refinement iteration count (T).  12 is AnimeInterp's default and is
-            kept for fidelity; ``iters`` is a runtime argument in baseline too,
-            so tuning it stays inside baseline's design rather than deviating
-            from it.
-            # TODO: PIPELINE.md §5 item 1 — the thesis gives no value for T.
-            # Sweep it before reporting results; 12 is a starting point, not a
-            # justified choice.
+            Refinement iteration count (T).  DECIDED: 12, inherited from
+            AnimeInterp, which is also RAFT's training default.  The thesis
+            specifies no value, so baseline fidelity is the deciding criterion
+            -- the same rule applied to the double-add of ``flow_init`` below.
+            Kept a runtime argument because it is one in baseline too, so
+            tuning stays inside baseline's design rather than deviating from
+            it; but 12 is the reported configuration, not a placeholder.
         upsample, test_mode : bool
             Accepted and unused.  Baseline declares them the same way; kept so
             this signature stays drop-in compatible with ``rfr_new.RFR``.
@@ -442,9 +501,26 @@ class FPNRFR(nn.Module):
                 RuntimeWarning, stacklevel=2,
             )
         H, W = image1.size()[2:4]
-        p4_0 = self._p4(image1)
-        p4_1 = self._p4(image2)
+        # p4 is index 3 of [p1..p5]. Reuse the caller's pyramid when given.
+        p4_0 = (pyramid1 if pyramid1 is not None else self.compute_pyramid(image1))[3]
+        p4_1 = (pyramid2 if pyramid2 is not None else self.compute_pyramid(image2))[3]
         h8, w8 = p4_0.shape[-2:]
+
+        # CorrBlock halves its volume (corr_levels - 1) times; once a spatial
+        # dim reaches 1, the vendored bilinear_sampler's `2*xgrid/(W-1)`
+        # divides by zero and every downstream value becomes NaN -- silently,
+        # with correct output SHAPE, which is what makes it worth an explicit
+        # check.  Per-axis: (128, 64) fails on width alone.
+        coarsest = min(h8, w8) >> (self.args.corr_levels - 1)
+        if coarsest < 2:
+            need = (1 << (self.args.corr_levels - 1)) * 2 * 8
+            raise ValueError(
+                f"input {H}x{W} is too small: FPN p4 is {h8}x{w8}, and "
+                f"corr_levels={self.args.corr_levels} reduces that to "
+                f"{coarsest} px on the shorter axis, where the correlation "
+                f"sampler divides by zero and returns all-NaN. Each side must "
+                f"be >= {need}px (or lower corr_levels)."
+            )
 
         # ── ROI texture map -> (N, 1, h8, w8) ───────────────────────────────
         have_roi = roi_texture_map is not None
@@ -457,9 +533,10 @@ class FPNRFR(nn.Module):
             # A mid-level constant is genuinely neutral for ErrorAttention,
             # which learns its own mapping, so 0.5 is fine as an input there.
             # It is NOT neutral for the per-iteration gate: with the default
-            # a=4, b=-1, sigmoid(4*0.5 - 1) = 0.73, which would silently damp
-            # every residual by 27% whenever Stage 8 is absent.  So that gate
-            # is disabled outright below rather than fed a misleading constant.
+            # a=8, b=-3.4, sigmoid(8*0.5 - 3.4) = 0.65, which would silently
+            # damp every residual by 35% whenever Stage 8 is absent.  So that
+            # gate is disabled outright below rather than fed a misleading
+            # constant.
             roi_8 = torch.full((image1.size(0), 1, h8, w8), 0.5,
                                device=image1.device, dtype=image1.dtype)
 
