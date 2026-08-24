@@ -110,7 +110,7 @@ dataset loaders are out of scope for this document.
 - **Output:** `fine_flow_0to1`, `fine_flow_1to0` — bidirectional fine flow, `(2, H, W)` each, at FPN's base resolution
 - **Status:** ✅ Implemented as `models/fpn_rfr/` (`FPNRFR` in `fpn_rfr.py`; `corr.py`/`update.py`/`utils.py` vendored verbatim from AnimeInterp). VGG-19 + FPN are nested inside the module, and `compute_pyramid()` exposes all 5 levels so one pass per frame can serve both this stage and Stage 13 — see `FPN_RFR_INTEGRATION.md`.
 - **Input-size floor:** each side must be >= 128px. `CorrBlock` halves its volume `corr_levels - 1` times and the sampler divides by zero once an axis reaches 1px, which produced silent all-NaN output. `FPNRFR.forward` now raises instead. Inherited from RAFT/AnimeInterp (baseline `BasicEncoder` is stride-8 too, so it has the same floor) — not introduced by the FPN swap, and never reached by real crops (>=352) or inference (960x540).
-- **Open parameter:** `T` (number of refinement iterations) is **not specified by the thesis** — treat as a configurable hyperparameter (e.g. `T: int` constructor arg with a placeholder default), not a hardcoded constant. Do not invent a "correct" value; leave it tunable and flag it in code comments as TBD.
+- **Resolved parameter:** `T` (number of refinement iterations) = **12**, inherited from AnimeInterp (also RAFT's training default). The thesis specifies no value, so baseline fidelity decides. Exposed as the `iters=` runtime argument, as in baseline — not a placeholder awaiting a sweep.
 
 ### Stage 10 — ROI Motion Magnitude Map
 - **Input:** `fine_flow_0to1`, `fine_flow_1to0` (Stage 9)
@@ -189,7 +189,7 @@ dataset loaders are out of scope for this document.
 
 These are gaps the thesis text doesn't resolve. Do not guess silently — surface these when the relevant stage is picked up:
 
-1. **Stage 9 — RFR iteration count `T`**: no target value given. Implement as a configurable constructor/config parameter, default TBD.
+1. ~~**Stage 9 — RFR iteration count `T`**~~ **RESOLVED:** `T = 12`, inherited from AnimeInterp (also RAFT's training default). The thesis specifies no value, so baseline fidelity decides — the same criterion used for the `flow_init` double-add. Remains a runtime argument (`iters=`) because it is one in baseline too, but 12 is the reported configuration, not a placeholder awaiting a sweep.
 2. ~~**Stage 14 — DCNv2 injection details**~~ **RESOLVED:** `fused_roi_map` scales each DCNv2 layer's modulation mask (`mask = sigmoid(raw_mask) * resize(roi_map, mask.shape)`). This is mask modulation — the standard DCNv2 reading of "offset modulation" (scales contribution of each deformably-sampled point, without changing where the network looks or what features it sees). Implemented in `models/synthesis/gridnet.py`'s `DeformConv2dModulated.forward()`. Flag if feature gating was actually intended instead.
 3. ~~**Stage 14 — `torchvision.ops.DeformConv2d` mask support**~~ **RESOLVED:** Verified against torchvision source (`deform_conv.py` + `deform_conv2d_kernel.cpp`). `DeformConv2d.forward(input, offset, mask=None)` supports true modulated DCNv2. Offset channels must be interleaved per sampling point (`[dy0, dx0, dy1, dx1, ...]`), confirmed against the kernel's `offset_idx = 2 * mask_idx` indexing.
 4. ~~**Stage 15 — blending counterpart**~~ **RESOLVED:** FPN level p1 (full input res, 256ch) → `FPNToRGB` 1×1 conv decoder (256→3ch) produces the blend counterpart. `fused_roi_map` serves as blend mask. See Stage 15 notes above and `models/synthesis/laplacian.py`.

@@ -54,9 +54,30 @@ Dataloader order (all 3 stages): raw image pair -> RAFT spatial augmentation (sc
 before augmentation. Raw pre-augmentation image is discarded after augmentation -- do not feed
 both raw and augmented versions through the model.
 
-Trainable this phase: FPN (lateral1-5, out1-5), RFR's ConvGRU/refinement stack.
-`[SEE fpn_levels.md]` -- which of lateral1-5/out1-5 actually receive gradient depends on how many
-pyramid levels the RFR consumes; measured, only three do if it consumes `p4` alone. Open item.
+Trainable this phase `[CORRECTED -- see fpn_levels.md]`: RFR's ConvGRU/refinement stack, and
+**only `lateral4`, `lateral5`, `out4`** of the FPN -- not all of lateral1-5/out1-5, as this doc
+previously claimed.
+
+`models/fpn_rfr/` has landed and consumes `p4` alone. The FPN's top-down pathway runs downward
+(`p4 = out4(lateral4(c4) + upsample(lateral5(c5)))`), so a p4-only consumer touches exactly
+three of the ten convolutions. The other seven -- `lateral1-3`, `out1-3`, `out5` -- receive
+exactly zero gradient for the whole of Part 1 and stay at their random initialization. That is
+~2.3M of the FPN's 3.33M parameters. Measured two ways (direct backprop through `FPN`, and
+`report_dead_parameters()` on step 1 of a real run); see `fpn_levels.md` §2.
+
+Two consequences worth stating rather than discovering later:
+
+- **Those random weights are saved into every Part 1 checkpoint**, indistinguishable from
+  trained ones. Anything that later reads `p1`/`p2`/`p3`/`p5` off `rfr_stage_c.pth` gets noise,
+  silently.
+- **They are also computed and discarded every forward.** `FPN.forward` always builds all five
+  levels, so Part 1 pays full pyramid cost to use one level.
+
+Both are fixable by giving `FPN` a `levels=` argument and constructing the nested instance with
+`levels=(4,)`. **Do not do this yet** -- it is entangled with the unresolved Stage 13 feature-source
+question (`PIPELINE.md` §5 item 7). If the synthesis path ends up sharing this FPN, `p1`-`p4` are
+needed and pruning would have to be undone.
+
 Frozen this phase: VGG-19 backbone (already ImageNet-pretrained; set `requires_grad=False` on
 all its parameters and exclude from optimizer).
 

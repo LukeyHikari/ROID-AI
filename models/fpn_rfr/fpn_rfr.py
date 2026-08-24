@@ -273,8 +273,8 @@ class FPNRFR(nn.Module):
         # gate is perfectly free to drive itself to ~1 everywhere and zero out
         # the ROI input, which would leave the pipeline working and the
         # ROI-guidance claim unsupported, with nothing failing to reveal it.
-        self.roi_scale = nn.Parameter(torch.tensor(4.0))    # a  TUNABLE
-        self.roi_bias = nn.Parameter(torch.tensor(-1.0))    # b  TUNABLE
+        self.roi_scale = nn.Parameter(torch.tensor(8.0))    # a  TUNABLE
+        self.roi_bias = nn.Parameter(torch.tensor(-3.4))    # b  TUNABLE
         self.roi_conv = nn.Sequential(
             nn.Conv2d(1, 16, 3, padding=1),
             nn.ReLU(inplace=True),
@@ -292,10 +292,25 @@ class FPNRFR(nn.Module):
         # on.  A one-step delay, not a permanent stall — the usual trade for a
         # branch that starts as an exact no-op.
         #
-        # a=4, b=-1 gives roi 0.05 -> gate 0.31 and roi 0.95 -> gate 0.94
-        # before any training.  `a` is deliberately left unconstrained: its
-        # converged value is a reportable result.  Clearly positive supports
-        # the texture prior; near zero means the data disagrees with it.
+        # a=8, b=-3.4 gives, before any training:
+        #     roi 0.05 -> gate 0.047     roi 0.70 -> gate 0.900
+        #     roi 0.25 -> gate 0.198     roi 0.95 -> gate 0.985
+        #
+        # These replace an earlier a=4, b=-1, which gave 0.31 at roi=0.05 --
+        # only a 3.2x suppression.  Measured against the divergence in
+        # docs/upstream_flow_issue_report.md (149.45px mean over a textureless
+        # region, amplified from a ~1px coarse init), 0.31 would have left
+        # ~46px: still a dominant false hotspot in the Stage 10 motion map.
+        # The sharper curve leaves ~7px there while passing MORE signal in
+        # textured regions (0.985 vs 0.943 at roi=0.95), so it is a strictly
+        # better separation, not a trade.
+        #
+        # This is an INITIALIZATION, not a constraint -- both stay learnable.
+        # What the affine term guarantees is monotonicity; the magnitude of
+        # suppression is an empirical outcome.  `a` is deliberately left
+        # unconstrained: its converged value is a reportable result.  Clearly
+        # positive supports the texture prior; near zero means the data
+        # disagrees with it.  Log roi_gate_response() to watch it.
         nn.init.zeros_(self.roi_conv[2].weight)
         nn.init.zeros_(self.roi_conv[2].bias)
 
@@ -419,13 +434,13 @@ class FPNRFR(nn.Module):
             ``roi_texture_map``, which accepts numpy because it has no baseline
             counterpart to stay faithful to.)
         iters : int
-            Refinement iteration count (T).  12 is AnimeInterp's default and is
-            kept for fidelity; ``iters`` is a runtime argument in baseline too,
-            so tuning it stays inside baseline's design rather than deviating
-            from it.
-            # TODO: PIPELINE.md §5 item 1 — the thesis gives no value for T.
-            # Sweep it before reporting results; 12 is a starting point, not a
-            # justified choice.
+            Refinement iteration count (T).  DECIDED: 12, inherited from
+            AnimeInterp, which is also RAFT's training default.  The thesis
+            specifies no value, so baseline fidelity is the deciding criterion
+            -- the same rule applied to the double-add of ``flow_init`` below.
+            Kept a runtime argument because it is one in baseline too, so
+            tuning stays inside baseline's design rather than deviating from
+            it; but 12 is the reported configuration, not a placeholder.
         upsample, test_mode : bool
             Accepted and unused.  Baseline declares them the same way; kept so
             this signature stays drop-in compatible with ``rfr_new.RFR``.
@@ -492,9 +507,10 @@ class FPNRFR(nn.Module):
             # A mid-level constant is genuinely neutral for ErrorAttention,
             # which learns its own mapping, so 0.5 is fine as an input there.
             # It is NOT neutral for the per-iteration gate: with the default
-            # a=4, b=-1, sigmoid(4*0.5 - 1) = 0.73, which would silently damp
-            # every residual by 27% whenever Stage 8 is absent.  So that gate
-            # is disabled outright below rather than fed a misleading constant.
+            # a=8, b=-3.4, sigmoid(8*0.5 - 3.4) = 0.65, which would silently
+            # damp every residual by 35% whenever Stage 8 is absent.  So that
+            # gate is disabled outright below rather than fed a misleading
+            # constant.
             roi_8 = torch.full((image1.size(0), 1, h8, w8), 0.5,
                                device=image1.device, dtype=image1.dtype)
 

@@ -1,7 +1,11 @@
 # FPN level coverage — which FPN weights actually train
 
-**Status:** open item. No code change made. Affects the Part 1 claim in
-`training_pipeline.md` and, later, the size of every checkpoint.
+**Status:** confirmed, documented, code fix deliberately deferred.
+`models/fpn_rfr/` has since landed and **does** consume `p4` alone, so the
+worst case below is the actual case. The false claim in `training_pipeline.md`
+Part 1 has been corrected. The `levels=` pruning in §5 is NOT done, because it
+is entangled with the unresolved Stage 13 feature-source question
+(`PIPELINE.md` §5 item 7) — see §4 below, which that question directly reopens.
 
 `training_pipeline.md` Part 1 says:
 
@@ -91,14 +95,29 @@ features while the flow path is held fixed.
 
 **Resolve the doc conflict in favour of `training_pipeline.md`:** `feat_ext` stays separate.
 
+> [!IMPORTANT]
+> **This section's recommendation is currently NOT what the other docs say.** After
+> `models/fpn_rfr/` landed, `FPNRFR.compute_pyramid()` was made public and
+> `forward()` gained optional `pyramid1`/`pyramid2` args specifically to allow the
+> shared-pass arrangement this section argues against, and `training_pipeline.md`'s
+> module tree was edited to match. The Part 2 objection above was not weighed at the
+> time and still stands unanswered.
+>
+> Note the code change itself is neutral — `compute_pyramid()` makes sharing
+> *possible* without forcing it; a separate `feat_ext` remains fully available.
+> What is committed is only the doc wording. Tracked as `PIPELINE.md` §5 item 7;
+> resolve before writing `models/AnimeInterp.py`.
+
 ## 5. Recommended action
 
 **Now — documentation only.** Correct the Part 1 line in `training_pipeline.md` to name what
 actually trains (`lateral4`, `lateral5`, `out4`) and why: Part 1 has no synthesis path, so the
 RFR is the FPN's only consumer, and it reads one level. No code change.
 
-**When `models/fpn_rfr/` lands — decide based on what it consumes.** If it still reads `p4`
-alone, add a `levels=` argument to `FPN`:
+**`models/fpn_rfr/` has landed, and it reads `p4` alone** (`fpn_rfr.py`'s `forward` takes
+index 3 of `compute_pyramid`). So the condition below is met — but hold until Stage 13's
+feature source is settled, since sharing would put `p1`-`p4` back in use. When cleared, add a
+`levels=` argument to `FPN`:
 
 ```python
 FPN(out_channels=256, levels=(4,))    # builds lateral4, lateral5, out4
