@@ -339,8 +339,18 @@ if __name__ == "__main__":
                 fpn0_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_0)}
                 fpn1_dict = {f"p{j+1}": _to_np(f[0]) for j, f in enumerate(fpn_features_1)}
 
-            np.save(os.path.join(triplet_out, "sgm_flow13.npy"), _to_np(flow_0to1))
-            np.save(os.path.join(triplet_out, "sgm_flow31.npy"), _to_np(flow_1to0))
+            # float32, not float64. DIS optical flow computes in float32, so
+            # the upcast stored no extra information -- measured round-trip
+            # error on an existing float64 file is exactly 0.0 -- while
+            # doubling disk. At (2, 540, 960) that is 7.9 MiB per file, so
+            # over train_10k's 10,000 triplets float64 costs ~158 GB against
+            # ~79 GB. train/atd_12k.py casts to float32 on load either way, so
+            # this changes storage only, and existing float64 files stay
+            # readable with identical values.
+            np.save(os.path.join(triplet_out, "sgm_flow13.npy"),
+                    _to_np(flow_0to1).astype(np.float32))
+            np.save(os.path.join(triplet_out, "sgm_flow31.npy"),
+                    _to_np(flow_1to0).astype(np.float32))
             if args.compute_fpn:
                 np.savez(os.path.join(triplet_out, "fpn_1.npz"), **fpn0_dict)
                 np.savez(os.path.join(triplet_out, "fpn_2.npz"), **fpn1_dict)

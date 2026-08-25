@@ -35,7 +35,7 @@ across rather than reset to identity.
 
 Status
 ------
-As with Part 2, ``models/AnimeInterp.py`` does not exist yet, so **this script
+As with Part 2, ``models/ROIDAI.py`` is the wrapper, so **this script
 cannot run**. See train/qvi_960.py's docstring for the module tree expected.
 
 Usage
@@ -67,7 +67,7 @@ if _ROOT not in sys.path:
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
 from train.losses import frame_l1_loss, psnr                     # noqa: E402
 from train.qvi_960 import latest_checkpoint                      # noqa: E402
-from train.roi_texture import roi_tensor_from_pair               # noqa: E402
+from train.roi_texture import roi_map_from_pair                  # noqa: E402
 
 # docs/training_pipeline.md, Part 3 table [LOCKED]
 MEAN = [0.429, 0.431, 0.397]   # carried from Part 2, NOT reset to identity
@@ -172,12 +172,15 @@ class AniTripletWithSGMFlow(Dataset):
         f13 = self._read_flow(flow_paths[0])
         f31 = self._read_flow(flow_paths[1])
 
-        # One call, so the crop offsets and the flip decision are shared between
-        # the images and both flow fields.
-        triplet, _, f13, f31 = self.augmentor(triplet, t=FIXED_T,
-                                              flow_0to1=f13, flow_1to0=f31)
+        # One call, so the crop offsets and the flip decision are shared
+        # between the images, both flow fields and the ROI map. The ROI map is
+        # built on the resized frame before the crop -- see
+        # TripletAugmentor.__call__'s roi_fn note.
+        triplet, _, f13, f31, roi = self.augmentor(
+            triplet, t=FIXED_T, flow_0to1=f13, flow_1to0=f31,
+            roi_fn=roi_map_from_pair if self.use_roi else None)
 
-        roi = (roi_tensor_from_pair(triplet[0], triplet[2]) if self.use_roi
+        roi = (torch.from_numpy(roi) if roi is not None
                else torch.zeros(1, *triplet[0].shape[:2], dtype=torch.float32))
 
         return {
@@ -195,17 +198,17 @@ class AniTripletWithSGMFlow(Dataset):
 # ---------------------------------------------------------------------------
 
 def build_model(args, device):
-    """Instantiate AnimeInterp and load Part 2's checkpoint with strict=True."""
+    """Instantiate ROIDAI and load Part 2's checkpoint with strict=True."""
     try:
-        from models.AnimeInterp import AnimeInterp
+        from models.ROIDAI import ROIDAI
     except ImportError as exc:
         raise SystemExit(
-            "models/AnimeInterp.py does not exist yet, so Part 3 cannot run:\n"
+            "models/ROIDAI.py could not be imported, so Part 3 cannot run:\n"
             f"    {exc}\n"
             "See train/qvi_960.py's docstring for the module tree expected."
         ) from exc
 
-    model = AnimeInterp(path=None).to(device)
+    model = ROIDAI(path=None).to(device)
 
     if args.part2_ckpt:
         ckpt = torch.load(args.part2_ckpt, map_location=device, weights_only=False)
@@ -268,8 +271,12 @@ def main():
 
     ap.add_argument('--epochs', type=int, default=EPOCHS)
     ap.add_argument('--batch_size', type=int, default=BATCH_SIZE,
-                    help='spec value 16; assumes a stronger GPU than the '
-                         'original authors used')
+                    help="spec value 16 (the paper's own value)")
+    ap.add_argument('--accum_steps', type=int, default=1,
+                    help='gradient accumulation; effective batch = '
+                         'batch_size x this. Batch 16 at 384x384 needs roughly '
+                         '85 GiB, so a smaller micro-batch plus accumulation '
+                         'is how to hold the spec effective batch.')
     ap.add_argument('--lr', type=float, default=INIT_LR,
                     help='constant — Part 3 has no scheduler')
     ap.add_argument('--crop', type=int, nargs=2, default=TRAIN_CROP, metavar=('H', 'W'))
@@ -338,6 +345,7 @@ def main():
         model.train()
         total_loss, n_batches = 0.0, 0
         start = time.time()
+        optimizer.zero_grad(set_to_none=True)
 
         for i, batch in enumerate(trainloader):
             I0 = batch['I0'].to(device, non_blocking=True)
@@ -347,16 +355,25 @@ def main():
             F21i = batch['F21i'].to(device, non_blocking=True)
             roi = None if args.no_roi else batch['roi'].to(device, non_blocking=True)
 
-            optimizer.zero_grad(set_to_none=True)
             output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi)
             loss = frame_l1_loss(output[0], IT)
-            loss.backward()
-            optimizer.step()
+            # Scale so the accumulated gradient matches what one large batch
+            # would have produced -- backward() sums, and the loss is a mean.
+            (loss / args.accum_steps).backward()
+            if (i + 1) % args.accum_steps == 0:
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
             total_loss += loss.item()
             n_batches += 1
             print(f"\r  epoch {epoch} {i + 1}/{len(trainloader)} "
                   f"loss={total_loss / n_batches:.5f}", end='', flush=True)
+
+        # A final partial accumulation group would otherwise carry its
+        # gradient into the next epoch; step it out here.
+        if n_batches % args.accum_steps:
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
 
         print()
         mins = (time.time() - start) / 60

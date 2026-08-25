@@ -238,6 +238,7 @@ class GridNet(nn.Module):
         out_channels: int,
         use_roi_offset: bool = True,
         use_roi_mask: bool = True,
+        use_upsample_tail: bool = False,
     ) -> None:
         """
         Ablation switches (both default to the full configuration):
@@ -251,6 +252,14 @@ class GridNet(nn.Module):
 
         Both False gives ordinary DCNv2 with no ROI guidance, which is the
         baseline arm of the ablation. See `DeformConv2dModulated`.
+
+        use_upsample_tail : bool
+            Only needed when the grid's top row runs BELOW full input
+            resolution. With the p1/p2/p3 level selection the top row is
+            already full-res -- matching baseline AnimeInterp, whose grid runs
+            at full/half/quarter -- so the tail is off. Set True if reverting
+            to p2/p3/p4, where the top row is half-res and the output has to
+            be learned back up.
         """
         super().__init__()
 
@@ -284,8 +293,10 @@ class GridNet(nn.Module):
         self.upsample_model_05 = UpsampleBlockDCN(64, 32)
         self.upsample_model_15 = UpsampleBlockDCN(96, 64)
 
-        # Learnable upsample tail: p2 resolution (1/2 input) -> full input res
-        self.upsample_tail = UpsampleBlockDCN(out_channels, out_channels)
+        # Learnable upsample tail -- only built when the grid's top row sits
+        # below full input resolution (see use_upsample_tail).
+        self.upsample_tail = (UpsampleBlockDCN(out_channels, out_channels)
+                              if use_upsample_tail else None)
 
         # Set on every DCNv2 layer after construction rather than threaded
         # through all three block classes -- same result, far less plumbing.
@@ -342,8 +353,9 @@ class GridNet(nn.Module):
 
         x_tail = self.residual_model_tail(x05, r)
 
-        # --- Upsample tail: p2 res -> full input res ---
-        x_full = self.upsample_tail(x_tail, r)
+        # --- Upsample tail (only when the top row is below full res) ---
+        x_full = (self.upsample_tail(x_tail, r)
+                  if self.upsample_tail is not None else x_tail)
         if target_size is not None:
             if tuple(x_full.shape[-2:]) != tuple(target_size):
                 x_full = F.interpolate(

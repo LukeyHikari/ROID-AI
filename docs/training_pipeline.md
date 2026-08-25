@@ -15,7 +15,9 @@ hardcode assumptions; surface to user if implementation requires a decision here
 ```
 AnimeInterp(nn.Module)
 ├── flownet: RFR(args)              # contains RFR's own submodules
-│   ├── fpn: FPN(out_channels=256)   # nested submodule -- NOT loaded/saved separately
+│   ├── fpn: FPN(256, levels=(4,))   # nested submodule -- NOT loaded/saved separately.
+│                                     #   levels=(4,): this path reads p4 only, so only
+│                                     #   lateral4/lateral5/out4 are built (see Part 1)
 │   ├── extractor / corr / update    # RFR internals (BasicEncoder replaced by fpn output,
 │                                     #   CorrBlock, SepConvGRU)
 │   └── roi_map input path           # Gabor ROI map used at two points: concatenated
@@ -23,7 +25,7 @@ AnimeInterp(nn.Module)
 │                                     #   (once, pre-loop), and a separate per-iteration
 │                                     #   sigmoid gate scaling every ConvGRU flow delta
 │                                     #   (all T refinement steps) -- see FPN_RFR_INTEGRATION.md
-├── feat_ext: FPN(out_channels=256)   # SEPARATE FPN head for warping -- own weights,
+├── feat_ext: FPN(256, levels=(1,2,3,4))  # SEPARATE FPN head for warping -- own weights,
 │                                     #   NOT shared with flownet.fpn. Random init;
 │                                     #   TRAINED in Part 2 while flownet is frozen.
 │                                     #   Just an FPN instance -- no wrapper class.
@@ -66,25 +68,26 @@ Trainable this phase `[CORRECTED -- see fpn_levels.md]`: RFR's ConvGRU/refinemen
 **only `lateral4`, `lateral5`, `out4`** of the FPN -- not all of lateral1-5/out1-5, as this doc
 previously claimed.
 
-`models/fpn_rfr/` has landed and consumes `p4` alone. The FPN's top-down pathway runs downward
+`models/fpn_rfr/` consumes `p4` alone. The FPN's top-down pathway runs downward
 (`p4 = out4(lateral4(c4) + upsample(lateral5(c5)))`), so a p4-only consumer touches exactly
-three of the ten convolutions. The other seven -- `lateral1-3`, `out1-3`, `out5` -- receive
-exactly zero gradient for the whole of Part 1 and stay at their random initialization. That is
-~2.3M of the FPN's 3.33M parameters. Measured two ways (direct backprop through `FPN`, and
-`report_dead_parameters()` on step 1 of a real run); see `fpn_levels.md` §2.
+three of the ten convolution pairs. The other seven -- `lateral1-3`, `out1-3`, `out5` -- could
+never receive gradient at all.
 
-Two consequences worth stating rather than discovering later:
+**RESOLVED by pruning.** `FPN` now takes a `levels=` argument and builds only what the
+requested levels reach: `lateral_j` for every `j >= min(levels)` (the top-down chain passes
+through them) and `out_i` only for `i` in `levels`. Instances:
 
-- **Those random weights are saved into every Part 1 checkpoint**, indistinguishable from
-  trained ones. Anything that later reads `p1`/`p2`/`p3`/`p5` off `rfr_stage_c.pth` gets noise,
-  silently.
-- **They are also computed and discarded every forward.** `FPN.forward` always builds all five
-  levels, so Part 1 pays full pyramid cost to use one level.
+| instance | levels | params | saved |
+|---|---|---|---|
+| `flownet.fpn` | `(4,)` | 852,736 | 2,475,776 |
+| `feat_ext` | `(1,2,3,4)` | 2,738,432 | 590,080 |
+| `sgm.py` inference | all 5 (default) | 3,328,512 | -- |
 
-Both are fixable by giving `FPN` a `levels=` argument and constructing the nested instance with
-`levels=(4,)`. **Do not do this yet** -- it is entangled with the unresolved Stage 13 feature-source
-question (`PIPELINE.md` §5 item 7). If the synthesis path ends up sharing this FPN, `p1`-`p4` are
-needed and pruning would have to be undone.
+3,065,856 parameters removed; verified `dead_params == 0` in every configuration. Note
+`feat_ext` had a dead convolution too -- it reads p1-p4 but never p5, so `out5` was unreachable
+there as well. `lateral5` is kept in both because p4 depends on it. `FPN.forward` still returns
+a 5-element list, with `None` for levels not built, so existing `[3]` indexing is unchanged.
+See `fpn_levels.md`.
 
 Frozen this phase: VGG-19 backbone (already ImageNet-pretrained; set `requires_grad=False` on
 all its parameters and exclude from optimizer).
@@ -94,7 +97,7 @@ training, sequence loss across all refinement iters, exponential weighting.
 
 | Stage | restore_ckpt | steps | batch | lr | image_size | wdecay | min_scale | max_scale | do_flip | gamma | extra |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| A: Chairs | none (random init) | 120000 | 8 | 0.00025 | 368x496 | 0.0001 | -0.1 | 1.0 | True | 0.8 | -- |
+| A: Chairs | warm-start (see below) | 120000 | 8 | 0.00025 | 368x496 | 0.0001 | -0.1 | 1.0 | True | 0.8 | -- |
 | B: Things3D | Stage A ckpt | 120000 | 5 | 0.0001 | 400x720 | 0.0001 | -0.4 | 0.8 | True | 0.8 | train on cleanpass+finalpass concatenated |
 | C: Sintel-mixed | Stage B ckpt | 120000 | 5 | 0.0001 | 368x768 | 0.00001 | see below | see below | see below | 0.85 | mixed dataset, see below |
 
@@ -107,9 +110,38 @@ Stage C dataset composition: `100*sintel_clean + 100*sintel_final + 200*kitti + 
 Output: standalone `rfr_stage_c.pth` (RFR + nested FPN weights only, no other submodules exist
 yet).
 
+Stage A warm-start (supersedes "random init"): `train/warmstart.py` builds Stage A's
+starting checkpoint from AnimeInterp's released weights. `update.py` is vendored byte-identical
+from AnimeInterp, so its trained `update_block` (30 tensors, 3.12M params) loads directly --
+the correlation volume's width is `corr_levels * (2*corr_radius+1)^2 = 324` regardless of
+feature channels, and the context split is `[128, 128]` in both, so every tensor entering
+`update_block` has the shape it had in baseline. `attention2` transfers partially (widened
+6 -> 7 channels for ROI, which is appended last, so baseline's channels map onto the front).
+After this, only **853,043 parameters are random** -- `fpn` (852,736) plus the ROI gate (307).
+Everything else is transferred (3.13M) or ImageNet-pretrained and frozen (`vgg`, 12.94M).
+
+    python train/warmstart.py --animeinterp checkpoints/anime_interp_full.ckpt
+    python train/raft.py --stage A --chairs_root <path>         --restore_ckpt checkpoints/RFR/rfr_warmstart.pth
+
+Keep the 120k steps: the FPN still starts random, and `OneCycleLR` is parameterised by the
+step count, so shortening it changes the whole LR curve rather than just the duration.
+Shape compatibility is not semantic compatibility -- these weights were trained against
+correlation volumes built from `BasicEncoder` features, so they are a strong initialization
+and Stage A is the adaptation step, not a formality.
+
+Measured throughput (RTX 3050 Ti Laptop, batch 1, all fitting in VRAM so these are compute
+and not memory spill): Part 1 `FPNRFR` at 368x496 = 294 ms/sample; Part 2 `ROIDAI` at 352x352
+= 730 ms/sample; Part 3 at 384x384 ~ 900 ms/sample. Scaling to an A100 PCIe at 5-8x (bandwidth
+192 -> 1555 GB/s, plus TF32) gives rough totals of **~13 h Part 1 Stage A, ~71 h Part 2, ~21 h
+Part 3** -- roughly 4.5 days end to end. Treat as +/-40%: the scaling factor is an estimate,
+and the Gabor ROI bank is 8 CPU convolutions per sample, so a `--num_workers` shortfall will
+idle the GPU. Benchmark one epoch on the real pod before committing.
+
 Batch sizes above assume 80GB-class GPU headroom -- verify against actual VRAM via
 `torch.cuda.max_memory_allocated()` before committing; fall back to gradient accumulation if
-needed to preserve effective batch size. `[PENDING: final GPU not yet confirmed]`.
+needed to preserve effective batch size. Measured on the full model at 384x384 with backward:
+~5.3 GiB/sample, so batch 16 needs roughly 85 GiB. `--accum_steps` now exists in all three
+trainers. `[PENDING: final GPU not yet confirmed]`.
 
 ---
 
@@ -151,11 +183,30 @@ for epoch in range(200):
 | Normalization | mean=[0.429, 0.431, 0.397], std=[1, 1, 1] |
 | Optimizer | Adam, no weight decay |
 
-Dataset extraction: standard `(I0, I_t, I1, t)` triplets with variable `t`. Do NOT implement
-QVI's original 4-input/7-target quadratic scheme -- this architecture is 2-frame-in/1-frame-out.
+Dataset extraction `[CLARIFIED against the actual data]`: standard `(I0, I_t, I1, t)` triplets
+with variable `t`. Do NOT implement QVI's original 4-input/7-target quadratic scheme -- this
+architecture is 2-frame-in/1-frame-out.
 
-Source data: QVI-960, 173 clips / 36926 frames, 960fps randomly downsampled to 240fps/480fps for
-augmentation, prior to triplet extraction.
+The data on disk *is* in QVI's quadratic layout. Every clip directory holds:
+
+    frame0.jpg  frame1.jpg  frame2.jpg  frame3.jpg     # 4 keyframes
+    framet1.jpg ... framet7.jpg                        # 7 intermediates
+
+Verified identical across a strided sample of all 10,518 clip directories (1080x1920 frames).
+QVI's convention: `framet1..framet7` lie *between* `frame1` and `frame2`; `frame0`/`frame3` are
+the extra context its quadratic model consumes. So a triplet is `(frame1, framet_i, frame2)`
+with `t = i/8`, and frame0/frame3 are ignored -- that is what "do not implement the quadratic
+scheme" means in practice.
+
+**Epoch semantics `[LOCKED]`: one sample per clip, target index drawn at random per access.**
+An epoch is 10,518 samples, NOT 73,626. Enumerating all 7 targets per epoch would make Part 2
+~14.7M samples instead of ~2.1M -- an estimated 500 A100-hours instead of 71 -- and the spec's
+200 epochs with milestones at 100/150 are AnimeInterp's numbers, written against a one-per-clip
+loader. All 7 targets are still seen, spread across the 200 epochs. Validation takes the middle
+target so the metric is deterministic across epochs.
+
+Source data: QVI-960, 173 source clips / 36926 frames, extracted into 10,518 septuplet
+directories.
 
 FPN + Gabor ROI map: still computed every iteration (forward pass runs through frozen
 `flownet`), just produce no gradient.
