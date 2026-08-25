@@ -102,9 +102,12 @@ class QVI960(Dataset):
     ignored -- which is exactly what docs/training_pipeline.md means by "Do NOT
     implement QVI's original 4-input/7-target quadratic scheme".
 
-    That yields 7 triplets per clip at ``t`` in {0.125, 0.25, ..., 0.875}: the
+    Each clip offers 7 possible targets at ``t`` in {0.125, ..., 0.875} -- the
     "variable t" Part 2 requires, taken from the data rather than synthesised
-    by resampling a frame sequence.
+    by resampling a frame sequence. **One sample per clip**: the target is
+    drawn at random per access in train mode, so an epoch is one pass over the
+    clips. See the note in ``__init__`` for why that matters (it is a ~7x
+    difference in total training cost).
 
     An earlier version of this class globbed ``*.jpg`` and sampled triplets by
     frame *gap*, assuming each clip was a flat temporal sequence. Sorted order
@@ -133,9 +136,22 @@ class QVI960(Dataset):
                 f"directory per clip; pass --trainset_root pointing at the "
                 f"parent of those directories.")
 
-        # One sample per (clip, target index). Clips missing the bracket pair
-        # or a given target are skipped rather than failing the run -- a
-        # partially-extracted dataset is a normal state to be in.
+        # ONE SAMPLE PER CLIP, not per (clip, target). Which of the 7 targets
+        # is used is drawn per __getitem__ in train mode, so an epoch is one
+        # pass over the clips -- 10,518 samples, not 73,626.
+        #
+        # This is a cost decision, and a large one. Enumerating all 7 targets
+        # makes an epoch 7x longer, and the spec's 200 epochs with MultiStepLR
+        # milestones at 100/150 are AnimeInterp's numbers, written against
+        # their loader. Reading them against a 7x epoch turns Part 2 from
+        # ~2.1M into ~14.7M samples -- an estimated 500 GPU-hours instead of
+        # 71 on an A100. All 7 targets are still seen, spread across the 200
+        # epochs rather than every epoch, and `t` stays variable as Part 2
+        # requires.
+        #
+        # Clips missing the bracket pair or all targets are skipped rather
+        # than failing the run -- a partially-extracted dataset is a normal
+        # state to be in.
         self.samples = []
         incomplete = 0
         for d in clip_dirs:
@@ -144,22 +160,27 @@ class QVI960(Dataset):
             if not (os.path.exists(i0) and os.path.exists(i1)):
                 incomplete += 1
                 continue
-            for i in range(1, self.N_TARGETS + 1):
-                it = os.path.join(d, f'framet{i}{self.EXT}')
-                if os.path.exists(it):
-                    # 7 intermediates over 8 equal intervals.
-                    self.samples.append((i0, it, i1, i / (self.N_TARGETS + 1)))
+            # 7 intermediates over 8 equal intervals -> t = i/8.
+            targets = [(os.path.join(d, f'framet{i}{self.EXT}'),
+                        i / (self.N_TARGETS + 1))
+                       for i in range(1, self.N_TARGETS + 1)
+                       if os.path.exists(os.path.join(d, f'framet{i}{self.EXT}'))]
+            if targets:
+                self.samples.append((i0, i1, targets))
+            else:
+                incomplete += 1
 
         if incomplete:
             print(f"  WARNING: {incomplete} clips skipped -- missing "
-                  f"{self.BRACKET[0]}/{self.BRACKET[1]}{self.EXT}")
+                  f"{self.BRACKET[0]}/{self.BRACKET[1]}{self.EXT} or all targets")
         if not self.samples:
             raise SystemExit(
                 f"no usable triplets under {root}. Expected each clip to hold "
                 f"{self.BRACKET[0]}{self.EXT}, {self.BRACKET[1]}{self.EXT} and "
                 f"framet1..framet{self.N_TARGETS}{self.EXT}.")
 
-        self.n_clips = len({s[0] for s in self.samples})
+        self.n_clips = len(self.samples)
+        self.n_triplets = sum(len(s[2]) for s in self.samples)
 
     def __len__(self):
         return len(self.samples)
@@ -172,7 +193,12 @@ class QVI960(Dataset):
         return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def __getitem__(self, index):
-        p0, pt, p1, t = self.samples[index]
+        p0, p1, targets = self.samples[index]
+        # Random target in train mode -- over 200 epochs every target is drawn
+        # many times, and `t` varies within and across epochs. Validation takes
+        # the middle target so the metric is deterministic across epochs.
+        pt, t = (random.choice(targets) if self.train
+                 else targets[len(targets) // 2])
         triplet = [self._read_rgb(p0), self._read_rgb(pt), self._read_rgb(p1)]
 
         # t travels with the triplet: a sequence reversal maps it to 1 - t.
@@ -333,7 +359,8 @@ def main():
                              num_workers=args.num_workers, drop_last=True,
                              pin_memory=(device == 'cuda'),
                              persistent_workers=args.num_workers > 0)
-    print(f"  {len(trainset)} training triplets from {trainset.n_clips} clips")
+    print(f"  {len(trainset)} samples/epoch from {trainset.n_clips} clips "
+          f"({trainset.n_triplets} distinct triplets, 1 drawn per clip per epoch)")
 
     valloader = None
     if args.valset_root:

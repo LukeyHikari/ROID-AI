@@ -129,6 +129,14 @@ Shape compatibility is not semantic compatibility -- these weights were trained 
 correlation volumes built from `BasicEncoder` features, so they are a strong initialization
 and Stage A is the adaptation step, not a formality.
 
+Measured throughput (RTX 3050 Ti Laptop, batch 1, all fitting in VRAM so these are compute
+and not memory spill): Part 1 `FPNRFR` at 368x496 = 294 ms/sample; Part 2 `ROIDAI` at 352x352
+= 730 ms/sample; Part 3 at 384x384 ~ 900 ms/sample. Scaling to an A100 PCIe at 5-8x (bandwidth
+192 -> 1555 GB/s, plus TF32) gives rough totals of **~13 h Part 1 Stage A, ~71 h Part 2, ~21 h
+Part 3** -- roughly 4.5 days end to end. Treat as +/-40%: the scaling factor is an estimate,
+and the Gabor ROI bank is 8 CPU convolutions per sample, so a `--num_workers` shortfall will
+idle the GPU. Benchmark one epoch on the real pod before committing.
+
 Batch sizes above assume 80GB-class GPU headroom -- verify against actual VRAM via
 `torch.cuda.max_memory_allocated()` before committing; fall back to gradient accumulation if
 needed to preserve effective batch size. Measured on the full model at 384x384 with backward:
@@ -175,11 +183,30 @@ for epoch in range(200):
 | Normalization | mean=[0.429, 0.431, 0.397], std=[1, 1, 1] |
 | Optimizer | Adam, no weight decay |
 
-Dataset extraction: standard `(I0, I_t, I1, t)` triplets with variable `t`. Do NOT implement
-QVI's original 4-input/7-target quadratic scheme -- this architecture is 2-frame-in/1-frame-out.
+Dataset extraction `[CLARIFIED against the actual data]`: standard `(I0, I_t, I1, t)` triplets
+with variable `t`. Do NOT implement QVI's original 4-input/7-target quadratic scheme -- this
+architecture is 2-frame-in/1-frame-out.
 
-Source data: QVI-960, 173 clips / 36926 frames, 960fps randomly downsampled to 240fps/480fps for
-augmentation, prior to triplet extraction.
+The data on disk *is* in QVI's quadratic layout. Every clip directory holds:
+
+    frame0.jpg  frame1.jpg  frame2.jpg  frame3.jpg     # 4 keyframes
+    framet1.jpg ... framet7.jpg                        # 7 intermediates
+
+Verified identical across a strided sample of all 10,518 clip directories (1080x1920 frames).
+QVI's convention: `framet1..framet7` lie *between* `frame1` and `frame2`; `frame0`/`frame3` are
+the extra context its quadratic model consumes. So a triplet is `(frame1, framet_i, frame2)`
+with `t = i/8`, and frame0/frame3 are ignored -- that is what "do not implement the quadratic
+scheme" means in practice.
+
+**Epoch semantics `[LOCKED]`: one sample per clip, target index drawn at random per access.**
+An epoch is 10,518 samples, NOT 73,626. Enumerating all 7 targets per epoch would make Part 2
+~14.7M samples instead of ~2.1M -- an estimated 500 A100-hours instead of 71 -- and the spec's
+200 epochs with milestones at 100/150 are AnimeInterp's numbers, written against a one-per-clip
+loader. All 7 targets are still seen, spread across the 200 epochs. Validation takes the middle
+target so the metric is deterministic across epochs.
+
+Source data: QVI-960, 173 source clips / 36926 frames, extracted into 10,518 septuplet
+directories.
 
 FPN + Gabor ROI map: still computed every iteration (forward pass runs through frozen
 `flownet`), just produce no gradient.
