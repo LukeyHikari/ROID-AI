@@ -268,7 +268,7 @@ def main():
 
     ap.add_argument('--epochs', type=int, default=EPOCHS)
     ap.add_argument('--batch_size', type=int, default=BATCH_SIZE,
-                    help='spec value 16 (the paper's own value)')
+                    help="spec value 16 (the paper's own value)")
     ap.add_argument('--accum_steps', type=int, default=1,
                     help='gradient accumulation; effective batch = '
                          'batch_size x this. Batch 16 at 384x384 needs roughly '

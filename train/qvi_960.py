@@ -22,8 +22,9 @@ avoids allocating optimizer state for parameters that will never move.
 **No SGM.** Part 2 passes ``F12i=None, F21i=None``. The precomputed SGM flow
 only enters in Part 3.
 
-``t`` is variable this phase — QVI-960's triplets are drawn at several temporal
-offsets, unlike ATD-12K's fixed true-middle frame.
+``t`` is variable this phase — QVI-960 ships 7 intermediate frames between
+``frame1`` and ``frame2``, giving ``t`` in {0.125, ..., 0.875}, unlike ATD-12K's
+fixed true-middle frame. See ``QVI960``'s docstring for the clip layout.
 
 Status
 ------
@@ -87,35 +88,39 @@ IMAGE_EXTS = ('*.png', '*.jpg', '*.jpeg', '*.bmp')
 # ---------------------------------------------------------------------------
 
 class QVI960(Dataset):
-    """QVI-960 triplets — ``(I0, I_t, I1)`` with variable ``t``.
+    """QVI-960 triplets, extracted from QVI's 4-input/7-target clip layout.
 
-    Expects one directory per clip, each holding that clip's frames in
-    filename-sortable order::
+    Every clip directory holds QVI's original quadratic-scheme files::
 
-        <root>/<clip>/00000.png
-        <root>/<clip>/00001.png
-        ...
+        frame0.jpg  frame1.jpg  frame2.jpg  frame3.jpg    # 4 keyframes
+        framet1.jpg ... framet7.jpg                       # 7 intermediates
 
-    The exact layout depends on how the dataset lands on the training host, so
-    ``--frame_glob`` overrides the per-clip pattern rather than the layout being
-    assumed.
+    QVI's convention is that ``framet1..framet7`` lie *between* ``frame1`` and
+    ``frame2``; ``frame0`` and ``frame3`` are the extra context its quadratic
+    model consumes. This architecture is 2-frame-in/1-frame-out, so a sample is
+    ``(frame1, framet_i, frame2)`` with ``t = i / 8``, and frame0/frame3 are
+    ignored -- which is exactly what docs/training_pipeline.md means by "Do NOT
+    implement QVI's original 4-input/7-target quadratic scheme".
 
-    Temporal sampling reproduces the spec's "960fps randomly downsampled to
-    240fps/480fps for augmentation, prior to triplet extraction": a gap of 4
-    source frames is 240fps, a gap of 2 is 480fps. ``I_t`` is drawn uniformly
-    from strictly inside the gap, so ``t`` takes 0.5 at gap 2 and
-    {0.25, 0.5, 0.75} at gap 4.
+    That yields 7 triplets per clip at ``t`` in {0.125, 0.25, ..., 0.875}: the
+    "variable t" Part 2 requires, taken from the data rather than synthesised
+    by resampling a frame sequence.
 
-    Only ``(I0, I_t, I1)`` is produced. The spec is explicit that QVI's original
-    4-input/7-target quadratic scheme is **not** implemented — this architecture
-    is 2-frame-in, 1-frame-out.
+    An earlier version of this class globbed ``*.jpg`` and sampled triplets by
+    frame *gap*, assuming each clip was a flat temporal sequence. Sorted order
+    puts ``framet1..framet7`` after ``frame3``, so that produced triplets like
+    ``(frame3, ?, framet2)`` -- frames that are not consecutive and not even in
+    temporal order. It would have trained on incoherent motion without erroring.
     """
 
+    BRACKET = ('frame1', 'frame2')      # the pair the targets sit between
+    N_TARGETS = 7                       # framet1..framet7
+    EXT = '.jpg'
+
     def __init__(self, root, resize=TRAIN_SIZE, crop_size=TRAIN_CROP,
-                 train=True, gaps=(2, 4), frame_glob=None, use_roi=True):
+                 train=True, use_roi=True):
         self.root = root
         self.train = train
-        self.gaps = tuple(sorted(gaps))
         self.use_roi = use_roi
         self.augmentor = TripletAugmentor(resize=resize, crop_size=crop_size,
                                           train=train)
@@ -128,26 +133,33 @@ class QVI960(Dataset):
                 f"directory per clip; pass --trainset_root pointing at the "
                 f"parent of those directories.")
 
-        self.clips = []
+        # One sample per (clip, target index). Clips missing the bracket pair
+        # or a given target are skipped rather than failing the run -- a
+        # partially-extracted dataset is a normal state to be in.
+        self.samples = []
+        incomplete = 0
         for d in clip_dirs:
-            frames = []
-            if frame_glob:
-                frames = sorted(glob.glob(os.path.join(d, frame_glob)))
-            else:
-                for ext in IMAGE_EXTS:
-                    frames.extend(glob.glob(os.path.join(d, ext)))
-                frames = sorted(frames)
-            if len(frames) > max(self.gaps):
-                self.clips.append(frames)
+            i0 = os.path.join(d, self.BRACKET[0] + self.EXT)
+            i1 = os.path.join(d, self.BRACKET[1] + self.EXT)
+            if not (os.path.exists(i0) and os.path.exists(i1)):
+                incomplete += 1
+                continue
+            for i in range(1, self.N_TARGETS + 1):
+                it = os.path.join(d, f'framet{i}{self.EXT}')
+                if os.path.exists(it):
+                    # 7 intermediates over 8 equal intervals.
+                    self.samples.append((i0, it, i1, i / (self.N_TARGETS + 1)))
 
-        # One index entry per usable start position, at the largest gap, so the
-        # sampler cannot pick a window that runs off the end of a clip.
-        max_gap = max(self.gaps)
-        self.samples = [(ci, k)
-                        for ci, frames in enumerate(self.clips)
-                        for k in range(len(frames) - max_gap)]
+        if incomplete:
+            print(f"  WARNING: {incomplete} clips skipped -- missing "
+                  f"{self.BRACKET[0]}/{self.BRACKET[1]}{self.EXT}")
         if not self.samples:
-            raise SystemExit(f"no usable triplets under {root}")
+            raise SystemExit(
+                f"no usable triplets under {root}. Expected each clip to hold "
+                f"{self.BRACKET[0]}{self.EXT}, {self.BRACKET[1]}{self.EXT} and "
+                f"framet1..framet{self.N_TARGETS}{self.EXT}.")
+
+        self.n_clips = len({s[0] for s in self.samples})
 
     def __len__(self):
         return len(self.samples)
@@ -160,21 +172,10 @@ class QVI960(Dataset):
         return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def __getitem__(self, index):
-        ci, k = self.samples[index]
-        frames = self.clips[ci]
+        p0, pt, p1, t = self.samples[index]
+        triplet = [self._read_rgb(p0), self._read_rgb(pt), self._read_rgb(p1)]
 
-        if self.train:
-            gap = random.choice(self.gaps)
-            j = random.randint(k + 1, k + gap - 1)
-        else:
-            gap = max(self.gaps)
-            j = k + gap // 2
-        t = (j - k) / float(gap)
-
-        triplet = [self._read_rgb(frames[k]),
-                   self._read_rgb(frames[j]),
-                   self._read_rgb(frames[k + gap])]
-
+        # t travels with the triplet: a sequence reversal maps it to 1 - t.
         triplet, t, _, _ = self.augmentor(triplet, t=t)
 
         # Spec order, carried over from Part 1: the ROI map describes the
@@ -288,8 +289,6 @@ def main():
                     help='QVI-960 root — one directory per clip')
     ap.add_argument('--valset_root', default=None,
                     help='optional held-out clips for L1/PSNR logging')
-    ap.add_argument('--frame_glob', default=None,
-                    help="per-clip frame pattern, e.g. 'frame_*.png'")
     ap.add_argument('--rfr_ckpt', default='checkpoints/RFR/rfr_stage_c.pth',
                     help="Part 1 output; loaded into flownet with strict=False")
     ap.add_argument('--checkpoint_dir', default='checkpoints/QVI960')
@@ -309,8 +308,6 @@ def main():
     ap.add_argument('--milestones', type=int, nargs='+', default=MILESTONES)
     ap.add_argument('--crop', type=int, nargs=2, default=TRAIN_CROP, metavar=('H', 'W'))
     ap.add_argument('--resize', type=int, nargs=2, default=TRAIN_SIZE, metavar=('W', 'H'))
-    ap.add_argument('--gaps', type=int, nargs='+', default=[2, 4],
-                    help='frame gaps: 4=240fps, 2=480fps from the 960fps source')
 
     ap.add_argument('--num_workers', type=int, default=8)
     ap.add_argument('--no_roi', action='store_true', help='ablation')
@@ -331,19 +328,17 @@ def main():
 
     trainset = QVI960(args.trainset_root, resize=tuple(args.resize),
                       crop_size=tuple(args.crop), train=True,
-                      gaps=tuple(args.gaps), frame_glob=args.frame_glob,
                       use_roi=not args.no_roi)
     trainloader = DataLoader(trainset, batch_size=args.batch_size, shuffle=True,
                              num_workers=args.num_workers, drop_last=True,
                              pin_memory=(device == 'cuda'),
                              persistent_workers=args.num_workers > 0)
-    print(f"  {len(trainset)} training triplets from {len(trainset.clips)} clips")
+    print(f"  {len(trainset)} training triplets from {trainset.n_clips} clips")
 
     valloader = None
     if args.valset_root:
         valset = QVI960(args.valset_root, resize=tuple(args.resize),
                         crop_size=tuple(args.crop), train=False,
-                        gaps=tuple(args.gaps), frame_glob=args.frame_glob,
                         use_roi=not args.no_roi)
         valloader = DataLoader(valset, batch_size=args.batch_size, shuffle=False,
                                num_workers=args.num_workers,
