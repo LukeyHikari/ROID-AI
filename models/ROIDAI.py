@@ -60,8 +60,18 @@ from models.synthesis.laplacian import FPNToRGB, LaplacianBlend
 MEAN = (0.429, 0.431, 0.397)
 STD = (1.0, 1.0, 1.0)
 
-# Stage 14 consumes p2/p3/p4 (docs/PIPELINE.md Stage 14, "FPN level selection
-# RESOLVED"); Stage 15's blend counterpart is p1.  Indices into [p1..p5].
+# Stage 14 consumes p2/p3/p4 -- 1/2, 1/4, 1/8 input resolution -- with a
+# learnable upsample tail restoring full resolution (docs/PIPELINE.md Stage 14).
+#
+# p1/p2/p3 was tried, since it matches baseline AnimeInterp's grid exactly
+# (baseline's top row runs at full res) and removes the upsample tail. It was
+# REVERTED: measured 1.6x peak memory (1.52 -> 2.42 GiB at 192^2, batch 1),
+# i.e. ~8.5 GiB/sample at 384^2 instead of ~5.3, cutting the max batch by ~40%.
+# Baseline affords a full-res top row because its features are 32/64/96
+# channels; ours are 256 (512 concatenated). To retry, set (0, 1, 2) here and
+# construct GridNet with use_upsample_tail=False.
+#
+# p1 still feeds Stage 15's blend counterpart.  Indices into [p1..p5].
 SYNTH_LEVELS = (1, 2, 3)     # p2, p3, p4
 BLEND_LEVEL = 0              # p1
 
@@ -82,9 +92,14 @@ class ROIDAI(nn.Module):
         self.iters = iters          # Stage 9 refinement count T
 
         self.flownet = FPNRFR(args)                 # Stage 9 (nested VGG + flow FPN)
-        self.feat_ext = FPN(out_channels=256)       # separate synthesis FPN head
+        # Separate synthesis FPN head. levels=(1,2,3,4) because this consumes
+        # p1 (Stage 15 blend) and p2/p3/p4 (Stage 14) -- never p5, so out5 would
+        # never receive gradient. lateral5 is still built: p4 needs it.
+        self.feat_ext = FPN(out_channels=256, levels=(1, 2, 3, 4))
         self.fwarp = ForwardWarp('summation')       # Stage 13
-        self.synnet = GridNet(6, 512, 512, 512, 3)  # Stage 14; 512 = 256*2 per level
+        # 512 = 256*2 per level (concat of both warp directions).  The tail is
+        # needed because SYNTH_LEVELS starts at p2, i.e. half input resolution.
+        self.synnet = GridNet(6, 512, 512, 512, 3, use_upsample_tail=True)
         self.fpn_to_rgb = FPNToRGB(256, 3)          # Stage 15 blend counterpart
         self.blend = LaplacianBlend(num_levels=blend_levels)
 
@@ -207,16 +222,20 @@ class ROIDAI(nn.Module):
             fused_roi = fuse_roi_maps(texture, motion, alpha=self.alpha)
 
         # -- Stage 12: temporal + per-level spatial flow scaling --------------
-        sizes = [tuple(p.shape[-2:]) for p in feat0]
-        flows_0, flows_1 = scale_flows_for_pyramid(F12, F21, sizes, t=tb)
+        # Only the levels actually consumed: feat_ext is built with
+        # levels=(1,2,3,4), so feat0[4] (p5) is None and must not be indexed.
+        levels = tuple(sorted({*SYNTH_LEVELS, BLEND_LEVEL}))
+        sizes = [tuple(feat0[i].shape[-2:]) for i in levels]
+        f0, f1 = scale_flows_for_pyramid(F12, F21, sizes, t=tb)
+        flows_0 = dict(zip(levels, f0))
+        flows_1 = dict(zip(levels, f1))
 
         # -- Stage 13: splat both directions at every level we consume --------
-        levels = (*SYNTH_LEVELS, BLEND_LEVEL)
         warps_0 = {i: self._splat_normalised(feat0[i], flows_0[i]) for i in levels}
         warps_1 = {i: self._splat_normalised(feat1[i], flows_1[i]) for i in levels}
 
-        # RGB is splatted at full resolution, then resized to the grid's top
-        # row -- warping first keeps detail a p2-resolution warp would lose.
+        # RGB is splatted at full resolution, then resized down to the grid's
+        # top row -- warping first keeps detail a p2-resolution warp would lose.
         rgb_t = torch.cat([self._splat_normalised(I0, flows_0[BLEND_LEVEL]),
                            self._splat_normalised(I1, flows_1[BLEND_LEVEL])], dim=1)
         top = warps_0[SYNTH_LEVELS[0]].shape[-2:]

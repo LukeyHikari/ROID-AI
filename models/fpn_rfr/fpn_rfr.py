@@ -252,7 +252,11 @@ class FPNRFR(nn.Module):
         # this module's state_dict, per docs/training_pipeline.md's
         # checkpointing rule -- not injected by the caller.
         self.vgg = createSharedVGG19()
-        self.fpn = FPN(out_channels=256)
+        # levels=(4,): this module consumes p4 alone, so only lateral4,
+        # lateral5 and out4 ever receive gradient. Building the rest would
+        # bake ~2.5M permanently-random parameters into every checkpoint and
+        # compute p1/p2/p3 each forward only to discard them. docs/fpn_levels.md
+        self.fpn = FPN(out_channels=256, levels=(4,))
         # ImageNet stats, same convention as sw_sgm/sgm.py's VGG feed. Buffers
         # so they move with .to(device); not persistent since they're a fixed
         # constant, not learned state worth carrying in a checkpoint.

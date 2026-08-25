@@ -268,8 +268,12 @@ def main():
 
     ap.add_argument('--epochs', type=int, default=EPOCHS)
     ap.add_argument('--batch_size', type=int, default=BATCH_SIZE,
-                    help='spec value 16; assumes a stronger GPU than the '
-                         'original authors used')
+                    help='spec value 16 (the paper's own value)')
+    ap.add_argument('--accum_steps', type=int, default=1,
+                    help='gradient accumulation; effective batch = '
+                         'batch_size x this. Batch 16 at 384x384 needs roughly '
+                         '85 GiB, so a smaller micro-batch plus accumulation '
+                         'is how to hold the spec effective batch.')
     ap.add_argument('--lr', type=float, default=INIT_LR,
                     help='constant — Part 3 has no scheduler')
     ap.add_argument('--crop', type=int, nargs=2, default=TRAIN_CROP, metavar=('H', 'W'))
@@ -338,6 +342,7 @@ def main():
         model.train()
         total_loss, n_batches = 0.0, 0
         start = time.time()
+        optimizer.zero_grad(set_to_none=True)
 
         for i, batch in enumerate(trainloader):
             I0 = batch['I0'].to(device, non_blocking=True)
@@ -347,16 +352,25 @@ def main():
             F21i = batch['F21i'].to(device, non_blocking=True)
             roi = None if args.no_roi else batch['roi'].to(device, non_blocking=True)
 
-            optimizer.zero_grad(set_to_none=True)
             output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi)
             loss = frame_l1_loss(output[0], IT)
-            loss.backward()
-            optimizer.step()
+            # Scale so the accumulated gradient matches what one large batch
+            # would have produced -- backward() sums, and the loss is a mean.
+            (loss / args.accum_steps).backward()
+            if (i + 1) % args.accum_steps == 0:
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
 
             total_loss += loss.item()
             n_batches += 1
             print(f"\r  epoch {epoch} {i + 1}/{len(trainloader)} "
                   f"loss={total_loss / n_batches:.5f}", end='', flush=True)
+
+        # A final partial accumulation group would otherwise carry its
+        # gradient into the next epoch; step it out here.
+        if n_batches % args.accum_steps:
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
 
         print()
         mins = (time.time() - start) / 60
