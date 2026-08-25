@@ -67,7 +67,7 @@ if _ROOT not in sys.path:
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
 from train.losses import frame_l1_loss, psnr                     # noqa: E402
 from train.qvi_960 import latest_checkpoint                      # noqa: E402
-from train.roi_texture import roi_tensor_from_pair               # noqa: E402
+from train.roi_texture import roi_map_from_pair                  # noqa: E402
 
 # docs/training_pipeline.md, Part 3 table [LOCKED]
 MEAN = [0.429, 0.431, 0.397]   # carried from Part 2, NOT reset to identity
@@ -172,12 +172,15 @@ class AniTripletWithSGMFlow(Dataset):
         f13 = self._read_flow(flow_paths[0])
         f31 = self._read_flow(flow_paths[1])
 
-        # One call, so the crop offsets and the flip decision are shared between
-        # the images and both flow fields.
-        triplet, _, f13, f31 = self.augmentor(triplet, t=FIXED_T,
-                                              flow_0to1=f13, flow_1to0=f31)
+        # One call, so the crop offsets and the flip decision are shared
+        # between the images, both flow fields and the ROI map. The ROI map is
+        # built on the resized frame before the crop -- see
+        # TripletAugmentor.__call__'s roi_fn note.
+        triplet, _, f13, f31, roi = self.augmentor(
+            triplet, t=FIXED_T, flow_0to1=f13, flow_1to0=f31,
+            roi_fn=roi_map_from_pair if self.use_roi else None)
 
-        roi = (roi_tensor_from_pair(triplet[0], triplet[2]) if self.use_roi
+        roi = (torch.from_numpy(roi) if roi is not None
                else torch.zeros(1, *triplet[0].shape[:2], dtype=torch.float32))
 
         return {

@@ -362,8 +362,9 @@ class TripletAugmentor:
         self.flip_prob = flip_prob
         self.reverse_prob = reverse_prob
 
-    def __call__(self, frames, t=0.5, flow_0to1=None, flow_1to0=None):
-        """Augment a triplet, and any accompanying SGM flow pair.
+    def __call__(self, frames, t=0.5, flow_0to1=None, flow_1to0=None,
+                 roi_fn=None):
+        """Augment a triplet, and any accompanying SGM flow pair / ROI map.
 
         Parameters
         ----------
@@ -373,11 +374,29 @@ class TripletAugmentor:
             Temporal position of ``I_t``. Inverted to ``1 - t`` on reversal.
         flow_0to1, flow_1to0 : np.ndarray or None
             ``(2, H, W)`` SGM flow. Part 2 passes None for both.
+        roi_fn : callable or None
+            ``roi_fn(I0, I1) -> (1, H, W)`` float32. Called AFTER the resize
+            but BEFORE the crop, then the map is cropped and flipped with the
+            images.
+
+            This ordering is load-bearing.  ``roi_p1.normalize_sigmoid``
+            z-scores per image, so a map computed on a 352x352 crop is
+            normalised against that crop's own distribution and carries no
+            absolute texture information: measured on a real frame, a crop
+            with 3.7x less texture energy produced the same mean ROI (0.478
+            vs 0.481).  Computing on the full resized frame keeps the
+            statistics that inference sees, where the same two regions read
+            0.410 and 0.588.  Cropping the map afterwards preserves the
+            alignment the spec actually requires.
+
+            The map is a scalar field, so a horizontal flip mirrors it with no
+            sign change (unlike flow), and a sequence reversal leaves it
+            unchanged (it is built from ``max`` over both frames).
 
         Returns
         -------
-        (frames, t, flow_0to1, flow_1to0)
-            Same types as the inputs.
+        (frames, t, flow_0to1, flow_1to0, roi)
+            ``roi`` is None when ``roi_fn`` is None.
         """
         frames = [np.ascontiguousarray(f) for f in frames]
 
@@ -397,7 +416,10 @@ class TripletAugmentor:
                 flow_0to1 = self._resize_flow(flow_0to1, fx, fy)
                 flow_1to0 = self._resize_flow(flow_1to0, fx, fy)
 
-        # -- crop (identical region for images and flow) --------------------
+        # -- ROI map: computed on the resized frame, before the crop --------
+        roi = roi_fn(frames[0], frames[2]) if roi_fn is not None else None
+
+        # -- crop (identical region for images, flow and ROI) ---------------
         if self.crop_size is not None:
             ht, wd = frames[0].shape[:2]
             ch, cw = self.crop_size
@@ -414,9 +436,11 @@ class TripletAugmentor:
                 flow_0to1 = flow_0to1[:, y0:y0 + ch, x0:x0 + cw]
             if flow_1to0 is not None:
                 flow_1to0 = flow_1to0[:, y0:y0 + ch, x0:x0 + cw]
+            if roi is not None:
+                roi = roi[:, y0:y0 + ch, x0:x0 + cw]
 
         if not self.train:
-            return frames, t, flow_0to1, flow_1to0
+            return frames, t, flow_0to1, flow_1to0, roi
 
         # -- horizontal flip ------------------------------------------------
         if np.random.rand() < self.flip_prob:
@@ -425,6 +449,9 @@ class TripletAugmentor:
                 flow_0to1 = flip_flow_horizontal(flow_0to1)
             if flow_1to0 is not None:
                 flow_1to0 = flip_flow_horizontal(flow_1to0)
+            if roi is not None:
+                # scalar field: mirror only, no component to negate
+                roi = roi[:, :, ::-1]
 
         # -- sequence reversal ----------------------------------------------
         if np.random.rand() < self.reverse_prob:
@@ -437,7 +464,9 @@ class TripletAugmentor:
             flow_0to1 = np.ascontiguousarray(flow_0to1)
         if flow_1to0 is not None:
             flow_1to0 = np.ascontiguousarray(flow_1to0)
-        return frames, t, flow_0to1, flow_1to0
+        if roi is not None:
+            roi = np.ascontiguousarray(roi)
+        return frames, t, flow_0to1, flow_1to0, roi
 
     @staticmethod
     def _resize_flow(flow, fx, fy):

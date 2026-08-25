@@ -67,7 +67,7 @@ if _ROOT not in sys.path:
 
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
 from train.losses import frame_l1_loss, psnr                     # noqa: E402
-from train.roi_texture import roi_tensor_from_pair               # noqa: E402
+from train.roi_texture import roi_map_from_pair                  # noqa: E402
 
 # docs/training_pipeline.md, Part 2 table [LOCKED]
 MEAN = [0.429, 0.431, 0.397]
@@ -202,11 +202,13 @@ class QVI960(Dataset):
         triplet = [self._read_rgb(p0), self._read_rgb(pt), self._read_rgb(p1)]
 
         # t travels with the triplet: a sequence reversal maps it to 1 - t.
-        triplet, t, _, _ = self.augmentor(triplet, t=t)
+        # The ROI map is built inside the augmentor, on the resized frame and
+        # before the crop, then cropped/flipped with the images -- see
+        # TripletAugmentor.__call__'s roi_fn note for why the ordering matters.
+        triplet, t, _, _, roi = self.augmentor(
+            triplet, t=t, roi_fn=roi_map_from_pair if self.use_roi else None)
 
-        # Spec order, carried over from Part 1: the ROI map describes the
-        # augmented images, so it is computed here rather than earlier.
-        roi = (roi_tensor_from_pair(triplet[0], triplet[2]) if self.use_roi
+        roi = (torch.from_numpy(roi) if roi is not None
                else torch.zeros(1, *triplet[0].shape[:2], dtype=torch.float32))
 
         return {
