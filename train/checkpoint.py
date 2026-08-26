@@ -37,11 +37,12 @@ import datetime
 import glob
 import hashlib
 import os
+import time
 
 import torch
 
 
-def atomic_save(obj, path):
+def atomic_save(obj, path, critical=True, attempts=25, delay=0.4):
     """Write a checkpoint so a crash mid-write cannot corrupt it.
 
     `torch.save` straight to the destination leaves a truncated file if the
@@ -49,10 +50,38 @@ def atomic_save(obj, path):
     is the newest, and every restart crashes on load. Write to a sibling temp
     file and rename: `os.replace` is atomic within a filesystem, so the
     destination is either the old checkpoint or the complete new one.
+
+    The rename is retried because on Windows it raises `PermissionError`
+    (WinError 32) when anything else holds the file open -- a virus scanner
+    reading a freshly written 166 MB checkpoint is enough, and that killed a
+    run during testing. POSIX rename has no such restriction, so on Linux the
+    first attempt always succeeds and the retry loop costs nothing.
+
+    `critical=False` marks a periodic save: if the rename never succeeds, warn
+    and carry on rather than ending a multi-day run over one skipped
+    checkpoint -- the next save will write it. Handoff exports keep
+    `critical=True`, since silently not producing them is worse.
+
+    Returns True if the checkpoint was committed.
     """
     tmp = path + '.tmp'
     torch.save(obj, tmp)
-    os.replace(tmp, path)
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return True
+        except PermissionError:
+            if attempt < attempts - 1:
+                time.sleep(delay)
+    if critical:
+        raise RuntimeError(
+            f"could not commit {path} after {attempts} attempts -- the "
+            f"destination or {os.path.basename(tmp)} is held open by another "
+            f"process (on Windows, typically a virus scanner)."
+        )
+    print(f"  WARNING: could not commit {path}; leaving {os.path.basename(tmp)} "
+          f"in place and continuing. The next periodic save will retry.")
+    return False
 
 
 def load_newest_valid(candidates, map_location):

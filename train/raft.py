@@ -677,7 +677,7 @@ def save(path, model, optimizer, scheduler, scaler, step, args, cfg):
         'stage': args.stage,
         'stage_name': cfg['name'],
         'args': vars(args),
-    }, path)
+    }, path, critical=False)
     print(f"  saved {path}")
 
 

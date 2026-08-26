@@ -501,7 +501,7 @@ def main():
             'scheduler': scheduler.state_dict(),
             'epoch': epoch,
             'args': vars(args),
-        }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"))
+        }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"), critical=False)
         prune_checkpoints(args.checkpoint_dir, args.keep_last)
 
     if device == 'cuda':
