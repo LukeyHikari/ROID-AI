@@ -66,6 +66,10 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
+from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
+                              export_final, extract_state,
+                              load_newest_valid, numbered_checkpoints,
+                              prune_checkpoints)
 from train.losses import frame_l1_loss, psnr                     # noqa: E402
 from train.roi_texture import roi_map_from_pair                  # noqa: E402
 
@@ -193,6 +197,27 @@ class QVI960(Dataset):
         return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def __getitem__(self, index):
+        """Read a sample, stepping past unreadable ones.
+
+        A raise here propagates out of the DataLoader worker and kills the
+        whole run. Across tens of thousands of files and hundreds of epochs a
+        single truncated JPEG would otherwise end a multi-hour job, so a bad
+        sample is reported once and the next index is tried instead. Repeated
+        failures still abort -- that is a broken dataset, not one bad file.
+        """
+        for offset in range(self.READ_RETRIES):
+            try:
+                return self._read_sample((index + offset) % len(self))
+            except Exception as exc:                # noqa: BLE001
+                print(f"  WARNING: unreadable sample {(index + offset) % len(self)} "
+                      f"({type(exc).__name__}: {exc}); trying the next one")
+        raise RuntimeError(
+            f"{self.READ_RETRIES} consecutive unreadable samples from index "
+            f"{index}. The dataset is damaged, not merely missing one file.")
+
+    READ_RETRIES = 5
+
+    def _read_sample(self, index):
         p0, p1, targets = self.samples[index]
         # Random target in train mode -- over 200 epochs every target is drawn
         # many times, and `t` varies within and across epochs. Validation takes
@@ -246,7 +271,8 @@ def build_model(args, device):
     # everywhere else.
     if args.rfr_ckpt:
         ckpt = torch.load(args.rfr_ckpt, map_location=device, weights_only=False)
-        state = ckpt.get('model', ckpt)
+        state = extract_state(ckpt)
+        describe_loaded(args.rfr_ckpt, ckpt)
         result = model.flownet.load_state_dict(state, strict=False)
         print(f"  loaded {args.rfr_ckpt} into flownet")
         if result.missing_keys:
@@ -341,6 +367,10 @@ def main():
     ap.add_argument('--no_roi', action='store_true', help='ablation')
     ap.add_argument('--log_file', default='train_qvi960.log')
     ap.add_argument('--seed', type=int, default=1234)
+    ap.add_argument('--max_nonfinite', type=int, default=20,
+                    help='abort after this many non-finite losses')
+    ap.add_argument('--keep_last', type=int, default=5,
+                    help='epoch checkpoints to retain (0 = keep all)')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -382,21 +412,29 @@ def main():
     scheduler = optim.lr_scheduler.MultiStepLR(optimizer, milestones=args.milestones,
                                                gamma=LR_GAMMA)
 
+    nonfinite = 0
     start_epoch = 0
-    resume_path = args.resume or (None if args.no_auto_resume
-                                  else latest_checkpoint(args.checkpoint_dir))
+    candidates = ([args.resume] if args.resume
+                  else ([] if args.no_auto_resume
+                        else numbered_checkpoints(args.checkpoint_dir)))
+    resume_path, ckpt = load_newest_valid(candidates, device)
     if resume_path:
-        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         core.load_state_dict(ckpt['state_dict'], strict=True)
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
         start_epoch = ckpt['epoch'] + 1
         print(f"  resumed {resume_path}; continuing from epoch {start_epoch}")
+        describe_loaded(resume_path, ckpt)
 
     for epoch in range(start_epoch, args.epochs):
         model.train()
         core.flownet.eval()          # frozen — keep it out of training mode
         total_loss, n_batches = 0.0, 0
+        # Counts micro-batches that actually contributed gradient. Must NOT be
+        # the enumerate index: a batch skipped by the non-finite guard adds
+        # nothing to the accumulation, so keying the optimizer step off `i`
+        # would step on a short group and leave the tail ungrouped.
+        micro = 0
         start = time.time()
         optimizer.zero_grad(set_to_none=True)
 
@@ -410,12 +448,37 @@ def main():
 
             output = forward_model(model, I0, I1, t, roi)
             loss = frame_l1_loss(output[0], IT)   # single L1, no sequence loss
+
+            # A non-finite loss poisons every weight on backward, after which
+            # training keeps reporting "success" while every checkpoint written
+            # is NaN. Drop the batch; abort if it persists, which means the run
+            # is diverging rather than hitting one bad sample.
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                optimizer.zero_grad(set_to_none=True)
+                print("")
+                print(f"  WARNING: non-finite loss, epoch {epoch} batch {i} "
+                      f"({nonfinite}/{args.max_nonfinite}); batch skipped")
+                if nonfinite >= args.max_nonfinite:
+                    raise SystemExit(
+                        f"aborting: {nonfinite} non-finite losses. The run is "
+                        f"diverging -- lower --lr or inspect the data rather "
+                        f"than continuing into NaN checkpoints.")
+                continue
+
             # Scale so the accumulated gradient matches what one large batch
             # would have produced -- backward() sums, and the loss is a mean.
+            # Consecutive, not cumulative: a diverging run produces a run of
+            # them, whereas isolated ones scattered over Part 2's ~526k batches
+            # are not grounds to abort a multi-day job.
+            nonfinite = 0
+
             (loss / args.accum_steps).backward()
-            if (i + 1) % args.accum_steps == 0:
+            micro += 1
+            if micro == args.accum_steps:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+                micro = 0
 
             total_loss += loss.item()
             n_batches += 1
@@ -424,9 +487,10 @@ def main():
 
         # A final partial accumulation group would otherwise carry its
         # gradient into the next epoch; step it out here.
-        if n_batches % args.accum_steps:
+        if micro:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            micro = 0
 
         print()
         mins = (time.time() - start) / 60
@@ -444,19 +508,26 @@ def main():
         # Per-epoch, after the epoch — MultiStepLR counts epochs, not steps.
         scheduler.step()
 
-        torch.save({
+        atomic_save({
             'state_dict': core.state_dict(),   # all 4 submodules, one file
             'optimizer': optimizer.state_dict(),
             'scheduler': scheduler.state_dict(),
             'epoch': epoch,
             'args': vars(args),
-        }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"))
+        }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"), critical=False)
+        prune_checkpoints(args.checkpoint_dir, args.keep_last)
 
     if device == 'cuda':
         print(f"peak VRAM: {torch.cuda.max_memory_allocated() / 1024 ** 3:.2f} GiB "
               f"at batch_size={args.batch_size}")
-    print(f"Part 2 complete. Load {args.checkpoint_dir}/{args.epochs - 1}.pth "
-          f"into train/atd_12k.py with strict=True.")
+    export_path = os.path.join(args.checkpoint_dir, 'roidai_part2.pth')
+    export_final(export_path, core.state_dict(), phase='part2-qvi960',
+                 progress={'epoch': args.epochs - 1},
+                 source=resume_path or args.rfr_ckpt, args=vars(args))
+    print("")
+    print("Part 2 complete. Hand roidai_part2.pth to Part 3:")
+    print(f"    python train/atd_12k.py --trainset_root <ATD train_10k> \\")
+    print(f"        --flow_root <SGM flows> --part2_ckpt {export_path}")
 
 
 @torch.no_grad()
@@ -476,17 +547,6 @@ def evaluate(model, loader, device, args):
         n += 1
     model.train()
     return l1_total / max(n, 1), psnr_total / max(n, 1)
-
-
-def latest_checkpoint(checkpoint_dir):
-    """Highest-numbered ``<epoch>.pth`` in the directory, or None."""
-    paths = glob.glob(os.path.join(checkpoint_dir, '*.pth'))
-    epochs = []
-    for p in paths:
-        stem = os.path.splitext(os.path.basename(p))[0]
-        if stem.isdigit():
-            epochs.append((int(stem), p))
-    return max(epochs)[1] if epochs else None
 
 
 if __name__ == '__main__':

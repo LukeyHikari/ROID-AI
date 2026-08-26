@@ -144,6 +144,15 @@ class ROIDAI(nn.Module):
         alone" behaviour without the masked assignment -- where nothing
         splatted, ``feat`` is already 0, so 0/1e-6 = 0.
         """
+        # softsplat asserts contiguity on its inputs. Training never trips
+        # this because DataLoader collation stacks into fresh contiguous
+        # storage, and full-frame inference happened to be saved by _pad_to
+        # (F.pad returns contiguous) -- but a hand-built tensor at a size
+        # already divisible by 8 reaches here straight off
+        # to_image_tensor's .permute(), which is a non-contiguous view, and
+        # the assert fires. Normalise here rather than relying on the caller.
+        feat = feat.contiguous()
+        flow = flow.contiguous()
         warped = self.fwarp(feat, flow)
         norm = self.fwarp(torch.ones_like(feat), flow)
         return warped / norm.clamp_min(1e-6)

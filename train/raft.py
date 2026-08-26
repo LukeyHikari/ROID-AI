@@ -65,12 +65,14 @@ effective batch size rather than silently training at a different one.
 """
 
 import argparse
+import glob
 import os
 import sys
 import time
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
@@ -82,8 +84,11 @@ from models.sw_sgm.fpn_connector import FPN                     # noqa: E402
 from models.sw_sgm.shared_vgg import SharedVgg19                # noqa: E402
 from train.augmentor import FlowAugmentor, SparseFlowAugmentor  # noqa: E402
 from train.eval_flow import VALIDATORS                          # noqa: E402
+from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
+                              export_final, load_newest_valid,
+                              numbered_checkpoints, prune_checkpoints)
 from train.losses import sequence_flow_loss                     # noqa: E402
-from train.roi_texture import roi_tensor_from_pair              # noqa: E402
+from train.roi_texture import roi_map_from_pair                 # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -177,10 +182,16 @@ class FlowPairDataset(Dataset):
         valid = (np.asarray(item[3], dtype=np.float32)
                  if self.sparse and len(item) > 3 else None)
 
-        img1, img2, flow, valid = self.augmentor(img1, img2, flow, valid)
+        # The ROI map is built inside the augmentor, on the scaled/flipped
+        # frame and before the crop, then cropped with the images -- see
+        # FlowAugmentor.spatial_transform. Still "from the augmented images"
+        # as the spec requires; the crop is just applied to it too, so the
+        # z-score is over the frame rather than over the crop.
+        img1, img2, flow, valid, roi = self.augmentor(
+            img1, img2, flow, valid,
+            roi_fn=roi_map_from_pair if self.use_roi else None)
 
-        # Spec order: ROI is computed from the augmented images, never before.
-        roi = (roi_tensor_from_pair(img1, img2) if self.use_roi
+        roi = (torch.from_numpy(roi) if roi is not None
                else torch.zeros(1, *img1.shape[:2], dtype=torch.float32))
 
         if valid is None:
@@ -339,7 +350,10 @@ def main():
     ap.add_argument('--restore_ckpt', default=None,
                     help='previous stage checkpoint (weights only)')
     ap.add_argument('--resume', default=None,
-                    help='resume this stage, restoring optimizer/scheduler/step')
+                    help='resume this stage, restoring optimizer/scheduler/step '
+                         '(default: newest <name>_<step>.pth in --checkpoint_dir)')
+    ap.add_argument('--no_auto_resume', action='store_true',
+                    help='start fresh even if a checkpoint for this stage exists')
 
     # dataset roots — deliberately unset by default; see docs/training_pipeline.md
     ap.add_argument('--chairs_root', default=None)
@@ -376,6 +390,11 @@ def main():
     ap.add_argument('--val_samples', type=int, default=None,
                     help='cap validation samples (quick checks)')
     ap.add_argument('--seed', type=int, default=1234)
+    ap.add_argument('--max_nonfinite', type=int, default=20,
+                    help='abort after this many non-finite losses')
+    ap.add_argument('--keep_last', type=int, default=5,
+                    help='periodic checkpoints to retain (0 = keep all). The '
+                         'final <name>.pth is never pruned.')
     args = ap.parse_args()
 
     cfg = STAGES[args.stage]
@@ -422,14 +441,27 @@ def main():
     scaler = torch.amp.GradScaler(device, enabled=args.mixed_precision)
 
     step = 0
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+    # Auto-resume by default, matching Parts 2 and 3. Without this a preempted
+    # pod that relaunches the same command silently restarts from step 0 via
+    # --restore_ckpt, and the log looks completely normal while hours are lost.
+    candidates = ([args.resume] if args.resume
+                  else ([] if args.no_auto_resume
+                        else numbered_checkpoints(args.checkpoint_dir,
+                                                  name + '_')))
+    resume_path, ckpt = load_newest_valid(candidates, device)
+    if resume_path:
         model.load_state_dict(ckpt['model'])
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
         scaler.load_state_dict(ckpt['scaler'])
         step = ckpt['step']
-        print(f"  resumed {args.resume} at step {step}")
+        print(f"  resumed {resume_path} at step {step}"
+              f"{' (auto)' if not args.resume else ''}")
+        describe_loaded(resume_path, ckpt)
+        if step >= steps:
+            print(f"  already at/past --steps={steps}; nothing to do. Use "
+                  f"--no_auto_resume to start over, or raise --steps.")
+            return
     elif args.restore_ckpt:
         ckpt = torch.load(args.restore_ckpt, map_location=device, weights_only=False)
         # strict=True: within Part 1 the module tree never changes between
@@ -440,10 +472,36 @@ def main():
               f"fresh optimizer")
 
     def flow_fn(image1, image2, roi):
-        """Final-flow closure for train/eval_flow.py."""
+        """Final-flow closure for train/eval_flow.py.
+
+        FPNRFR's return shape depends on BOTH `requires_sq_flow` and
+        train/eval mode -- three cases, documented on its `forward`:
+
+            requires_sq_flow=False, either mode -> (f12, f12_init, error21)
+            requires_sq_flow=True,  train()     -> [p_0 .. p_T]
+            requires_sq_flow=True,  eval()      -> ([p_T], f12_init)
+
+        `run_validation` puts the model in eval, so Part 1 hits the third
+        case -- where the last element is `f12_init`, which is None because
+        Part 1 always passes flow_init=None. A blanket `preds[-1]` therefore
+        returned None and every validation raised on `.shape`. Dispatch on the
+        flag and the mode instead of guessing from the structure: the first
+        and second cases are both sequences of tensors and cannot be told
+        apart by shape alone.
+        """
         preds = model(image1, image2, roi_texture_map=roi,
                       iters=args.iters, flow_init=None)
-        return preds[-1] if isinstance(preds, (list, tuple)) else preds
+        if torch.is_tensor(preds):
+            return preds
+        # requires_sq_flow lives on the model's RFRArgs, NOT on the argparse
+        # namespace -- reading it off `args` silently yields False and sends
+        # every call down the wrong branch.
+        core = model.module if isinstance(model, nn.DataParallel) else model
+        if not getattr(core.args, 'requires_sq_flow', False):
+            return preds[0]                       # (f12, f12_init, error21)
+        if core.training:
+            return preds[-1]                      # [p_0 .. p_T]
+        return preds[0][-1]                       # ([p_T], f12_init)
 
     def run_validation():
         model.eval()
@@ -465,6 +523,7 @@ def main():
     freeze_vgg_eval(model)
     running, t0 = {}, time.time()
     micro = 0
+    nonfinite = 0
     done = False
 
     while not done:
@@ -479,6 +538,30 @@ def main():
                           iters=args.iters, flow_init=None)
             loss, metrics = sequence_flow_loss(preds, flow_gt, valid=valid,
                                                gamma=gamma)
+
+            # A non-finite loss poisons every weight on backward, and training
+            # then reports "success" for hours while every checkpoint written
+            # is NaN. Drop the batch instead; abort if it keeps happening,
+            # since that means the run is diverging rather than hitting one bad
+            # sample. Flow divergence is a live risk here -- see
+            # docs/upstream_flow_issue_report.md.
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                optimizer.zero_grad(set_to_none=True)
+                micro = 0
+                print(f"  WARNING: non-finite loss at step {step} "
+                      f"({nonfinite}/{args.max_nonfinite}); batch skipped")
+                if nonfinite >= args.max_nonfinite:
+                    raise SystemExit(
+                        f"aborting: {nonfinite} non-finite losses. The run is "
+                        f"diverging -- lower --lr or inspect the data rather "
+                        f"than continuing into NaN checkpoints.")
+                continue
+
+            # Consecutive, not cumulative -- see the comment in the guard
+            # above; isolated non-finite losses over 120k steps are not
+            # grounds to abort.
+            nonfinite = 0
 
             scaler.scale(loss / args.accum_steps).backward()
             micro += 1
@@ -508,7 +591,17 @@ def main():
                 running = {}
 
             if step % args.val_freq == 0 and args.validation:
-                results = run_validation()
+                # Never let a validation problem end a training run -- a bad
+                # dataset root or a torchvision hiccup at step 5000 would
+                # otherwise throw away everything up to that point.
+                try:
+                    results = run_validation()
+                except Exception as exc:            # noqa: BLE001
+                    print(f"  WARNING: validation failed ({type(exc).__name__}: "
+                          f"{exc}); continuing training")
+                    model.train()
+                    freeze_vgg_eval(model)
+                    results = {}
                 if results:
                     print("  val: " + " ".join(f"{k}={v:.4f}"
                                                for k, v in sorted(results.items())))
@@ -516,6 +609,8 @@ def main():
             if step % args.save_freq == 0 or step >= steps:
                 path = os.path.join(args.checkpoint_dir, f"{name}_{step}.pth")
                 save(path, model, optimizer, scheduler, scaler, step, args, cfg)
+                prune_checkpoints(args.checkpoint_dir, args.keep_last,
+                                  prefix=name + '_')
 
             if step >= steps:
                 done = True
@@ -524,16 +619,24 @@ def main():
     final = os.path.join(args.checkpoint_dir, f"{name}.pth")
     save(final, model, optimizer, scheduler, scaler, step, args, cfg)
 
+    # The handoff artifact for Part 2 -- weights only, provenance, hash.
+    core_model = model.module if isinstance(model, nn.DataParallel) else model
+    export_final(os.path.join(args.checkpoint_dir, f"{name}_export.pth"),
+                 core_model.state_dict(), phase=f"part1-stage{args.stage}",
+                 progress={'step': step},
+                 source=resume_path or args.restore_ckpt, args=vars(args))
+
     if device == 'cuda':
         # The spec asks for this before committing to its batch sizes:
         # "verify against actual VRAM via torch.cuda.max_memory_allocated()".
         peak = torch.cuda.max_memory_allocated() / 1024 ** 3
         print(f"peak VRAM: {peak:.2f} GiB at batch_size={batch_size} crop={crop}")
 
+    print("")
     print(f"stage {args.stage} complete -> {final}")
-    if args.stage == 'C':
-        print("This is Part 1's output. Load it into model.flownet in "
-              "train/qvi_960.py with strict=False.")
+    print(f"Hand {name}_export.pth to Part 2:")
+    print(f"    python train/qvi_960.py --trainset_root <QVI-960> \\")
+    print(f"        --rfr_ckpt {os.path.join(args.checkpoint_dir, name + '_export.pth')}")
 
 
 def report_dead_parameters(model):
@@ -570,7 +673,7 @@ def save(path, model, optimizer, scheduler, scaler, step, args, cfg):
     the rest — ``state_dict()`` covers nested submodules, so as long as the FPN
     is nested (``build_model`` enforces that) one file is complete.
     """
-    torch.save({
+    atomic_save({
         'model': model.state_dict(),
         'optimizer': optimizer.state_dict(),
         'scheduler': scheduler.state_dict(),
@@ -579,7 +682,7 @@ def save(path, model, optimizer, scheduler, scaler, step, args, cfg):
         'stage': args.stage,
         'stage_name': cfg['name'],
         'args': vars(args),
-    }, path)
+    }, path, critical=False)
     print(f"  saved {path}")
 
 

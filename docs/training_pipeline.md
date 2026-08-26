@@ -59,10 +59,22 @@ save paths for `fpn` vs `flownet` vs `feat_ext` vs `synnet`. One file per checkp
 Standalone `RFR` object training (no `AnimeInterp` wrapper exists yet at this stage -- do not
 instantiate `feat_ext`/`synnet` until Part 2).
 
-Dataloader order (all 3 stages): raw image pair -> RAFT spatial augmentation (scale/crop/flip)
--> THEN compute FPN features + Gabor ROI map from the augmented images. Do not compute FPN/ROI
-before augmentation. Raw pre-augmentation image is discarded after augmentation -- do not feed
-both raw and augmented versions through the model.
+Dataloader order (all 3 stages): raw image pair -> RAFT spatial augmentation (scale/flip)
+-> Gabor ROI map -> THEN crop. FPN features are computed inside the model, downstream of the
+same augmented crop. Raw pre-augmentation image is discarded -- do not feed both raw and
+augmented versions through the model.
+
+`[REFINED]` The ROI map is built after the scale/flip but **before the crop**, and is then
+cropped with the images (`FlowAugmentor.spatial_transform`). It is still computed from the
+augmented images, as this doc requires -- the crop is simply applied to it too. The reason is
+that `roi_p1.normalize_sigmoid` z-scores per image, so a map built on the crop is normalised
+against that crop and carries no absolute texture information. It matters more in Part 1 than
+it looks: Stage A scales by up to 2x, leaving the crop as little as 23% of the frame, and
+`roi_scale`/`roi_bias` are trained almost exclusively here (Part 2 freezes `flownet`, Part 3
+runs at lr 1e-6). Measured per-crop ROI mean spread over 40 augmented crops: **0.026 computing
+after the crop, 0.245 computing before it.** The same ordering applies in Parts 2-3 via
+`TripletAugmentor` (spread 0.003 -> 0.179), so all three phases and inference now train the
+gate on the same statistics.
 
 Trainable this phase `[CORRECTED -- see fpn_levels.md]`: RFR's ConvGRU/refinement stack, and
 **only `lateral4`, `lateral5`, `out4`** of the FPN -- not all of lateral1-5/out1-5, as this doc
@@ -258,6 +270,58 @@ Loop: epoch-based, same shape as Part 2 but with `flow_init` populated and `t` f
 Model load: `model.load_state_dict(torch.load(part2_ckpt)['state_dict'], strict=True)`.
 
 Output: final trained model for evaluation/inference.
+
+---
+
+## Phase handoff artifacts
+
+The three parts are separate runs joined only by a file, and that file may
+cross machines or cloud projects (phases split across collaborators' accounts).
+Each part therefore writes ONE canonical, unnumbered export at the end --
+distinct from the numbered periodic checkpoints, which are for resuming *that*
+run and are subject to `--keep_last` pruning:
+
+| part | export | consumed by |
+|---|---|---|
+| 1 | `<name>_export.pth` | `qvi_960.py --rfr_ckpt` |
+| 2 | `roidai_part2.pth` | `atd_12k.py --part2_ckpt` |
+| 3 | `roidai_final.pth` | evaluation / inference |
+
+An export carries **weights only** -- optimizer and scheduler state exist to
+resume the producing run and are meaningless downstream, so dropping them
+roughly halves the transfer (Part 2: 135 MB -> 88 MB). It also carries
+provenance (phase, epoch/step, the upstream checkpoint it chained from,
+timestamp) and prints a **SHA-256**, which the receiving phase prints again on
+load. A truncated or incomplete transfer is then caught before a paid run
+starts rather than part-way through it. Each trainer prints the exact next
+command on completion.
+
+Weights live under both `state_dict` and `model` in an export, because the two
+downstream loaders look for different keys; `torch.save` stores the shared
+reference once, so this costs no extra bytes. `train/checkpoint.py` owns all
+of this -- `atomic_save`, `load_newest_valid`, `numbered_checkpoints`,
+`prune_checkpoints`, `export_final`, `extract_state`, `describe_loaded` --
+shared by all three parts rather than duplicated.
+
+---
+
+## Operational safeguards (long unattended runs)
+
+Added after a pre-training audit, because every one of these failures is silent
+or expensive on a paid pod. All are on by default; each has an opt-out.
+
+| Safeguard | Behaviour | Flag |
+|---|---|---|
+| Auto-resume, Part 1 | `raft.py` now resumes the newest `<name>_<step>.pth` automatically, like Parts 2/3. Previously a preempted pod that relaunched the same command silently restarted from step 0 via `--restore_ckpt`, with a normal-looking log. | `--no_auto_resume` |
+| Non-finite loss guard | The batch is dropped and counted; the run aborts after N. Without it a NaN loss poisons every weight on `backward`, and training reports success for hours while writing NaN checkpoints. Flow divergence is a live risk here -- see `upstream_flow_issue_report.md`. | `--max_nonfinite` (default 20) |
+| Validation cannot kill training | `run_validation()` is wrapped; a bad dataset root or torchvision problem at step 5000 logs a warning instead of discarding the run. | -- |
+| Unreadable-sample retry | A dataset read steps past a corrupt file and tries the next index, aborting only after 5 consecutive failures. One truncated JPEG among tens of thousands would otherwise end a multi-hour job from inside a DataLoader worker. | `READ_RETRIES` |
+| Checkpoint pruning | Only the newest N periodic checkpoints are kept; the final `<name>.pth` is never pruned. Unpruned, Part 2 writes ~26 GB (135 MB x 200 epochs), Part 3 ~8 GB, Part 1 ~2 GB. | `--keep_last` (default 5, 0 = keep all) |
+| Partial SGM refused | Part 3 refuses to start when any clip lacks precomputed flow, rather than warning once and training on whatever subset finished. | `--allow_partial_flow` |
+
+Not fixed, known: `eval_flow.py` pads images but not the ROI map, so Part 1's
+validation ROI is slightly misaligned by the internal resize. Metric noise
+only, no crash, and it does not affect training.
 
 ---
 

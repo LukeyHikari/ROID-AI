@@ -251,6 +251,29 @@ stays near init or flattens, this module has no fallback — the report's
 defense #1, a hard per-iteration clamp on `delta_flow`, is not implemented
 here and would need adding.
 
+## Image scale at the ErrorAttention boundary
+
+`FPNRFR.forward` takes images in `[0, 255]`, because VGG-19 and the correlation
+path both need that range. **`ErrorAttention` does not** -- baseline fed the
+whole RFR `(I - 0.5) / 0.5`, so its convolutions were trained on `[-1, 1]`.
+`forward` therefore converts at that one boundary (`im18 = im18 / 127.5 - 1.0`).
+
+Not cosmetic. Measured with `[0, 255]` reaching it:
+
+| | `[0, 255]` in | `[-1, 1]` in (fixed) |
+|---|---|---|
+| ErrorAttention input abs-max | 346.5 | 2.38 |
+| ErrorAttention output abs-max | 35.6 | 0.22 |
+| `gate = exp(-a^2)` mean | **0.082** | **0.996** |
+| fraction of pixels with gate > 1e-6 | **32%** | **100%** |
+
+`gate` multiplies the coarse-flow initialization, so a saturated gate nullifies
+most of the SGM flow that Part 3 exists to exploit, and it zeroes the gradient
+back into `attention2` -- which then cannot train its way out. It also
+mismatches the warm-started `attention2` weights, which AnimeInterp trained on
+`[-1, 1]`. Symptom in the dead-parameter audit: all 8 `attention2` tensors
+reporting no gradient even with `flow_init` supplied.
+
 ## Summary checklist for implementation
 
 - [x] Bypass `extractor.py` entirely (`BasicEncoder`, `BasicEncoder1`, `SmallEncoder`,
