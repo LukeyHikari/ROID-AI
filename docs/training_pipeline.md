@@ -273,6 +273,38 @@ Output: final trained model for evaluation/inference.
 
 ---
 
+## Phase handoff artifacts
+
+The three parts are separate runs joined only by a file, and that file may
+cross machines or cloud projects (phases split across collaborators' accounts).
+Each part therefore writes ONE canonical, unnumbered export at the end --
+distinct from the numbered periodic checkpoints, which are for resuming *that*
+run and are subject to `--keep_last` pruning:
+
+| part | export | consumed by |
+|---|---|---|
+| 1 | `<name>_export.pth` | `qvi_960.py --rfr_ckpt` |
+| 2 | `roidai_part2.pth` | `atd_12k.py --part2_ckpt` |
+| 3 | `roidai_final.pth` | evaluation / inference |
+
+An export carries **weights only** -- optimizer and scheduler state exist to
+resume the producing run and are meaningless downstream, so dropping them
+roughly halves the transfer (Part 2: 135 MB -> 88 MB). It also carries
+provenance (phase, epoch/step, the upstream checkpoint it chained from,
+timestamp) and prints a **SHA-256**, which the receiving phase prints again on
+load. A truncated or incomplete transfer is then caught before a paid run
+starts rather than part-way through it. Each trainer prints the exact next
+command on completion.
+
+Weights live under both `state_dict` and `model` in an export, because the two
+downstream loaders look for different keys; `torch.save` stores the shared
+reference once, so this costs no extra bytes. `train/checkpoint.py` owns all
+of this -- `atomic_save`, `load_newest_valid`, `numbered_checkpoints`,
+`prune_checkpoints`, `export_final`, `extract_state`, `describe_loaded` --
+shared by all three parts rather than duplicated.
+
+---
+
 ## Operational safeguards (long unattended runs)
 
 Added after a pre-training audit, because every one of these failures is silent

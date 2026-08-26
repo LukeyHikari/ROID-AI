@@ -84,6 +84,9 @@ from models.sw_sgm.fpn_connector import FPN                     # noqa: E402
 from models.sw_sgm.shared_vgg import SharedVgg19                # noqa: E402
 from train.augmentor import FlowAugmentor, SparseFlowAugmentor  # noqa: E402
 from train.eval_flow import VALIDATORS                          # noqa: E402
+from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
+                              export_final, load_newest_valid,
+                              numbered_checkpoints, prune_checkpoints)
 from train.losses import sequence_flow_loss                     # noqa: E402
 from train.roi_texture import roi_map_from_pair                 # noqa: E402
 
@@ -441,10 +444,12 @@ def main():
     # Auto-resume by default, matching Parts 2 and 3. Without this a preempted
     # pod that relaunches the same command silently restarts from step 0 via
     # --restore_ckpt, and the log looks completely normal while hours are lost.
-    resume_path = args.resume or (None if args.no_auto_resume
-                                  else latest_step_checkpoint(args.checkpoint_dir, name))
+    candidates = ([args.resume] if args.resume
+                  else ([] if args.no_auto_resume
+                        else numbered_checkpoints(args.checkpoint_dir,
+                                                  name + '_')))
+    resume_path, ckpt = load_newest_valid(candidates, device)
     if resume_path:
-        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt['model'])
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
@@ -452,6 +457,7 @@ def main():
         step = ckpt['step']
         print(f"  resumed {resume_path} at step {step}"
               f"{' (auto)' if not args.resume else ''}")
+        describe_loaded(resume_path, ckpt)
         if step >= steps:
             print(f"  already at/past --steps={steps}; nothing to do. Use "
                   f"--no_auto_resume to start over, or raise --steps.")
@@ -598,7 +604,8 @@ def main():
             if step % args.save_freq == 0 or step >= steps:
                 path = os.path.join(args.checkpoint_dir, f"{name}_{step}.pth")
                 save(path, model, optimizer, scheduler, scaler, step, args, cfg)
-                prune_checkpoints(args.checkpoint_dir, name, args.keep_last)
+                prune_checkpoints(args.checkpoint_dir, args.keep_last,
+                                  prefix=name + '_')
 
             if step >= steps:
                 done = True
@@ -607,16 +614,24 @@ def main():
     final = os.path.join(args.checkpoint_dir, f"{name}.pth")
     save(final, model, optimizer, scheduler, scaler, step, args, cfg)
 
+    # The handoff artifact for Part 2 -- weights only, provenance, hash.
+    core_model = model.module if isinstance(model, nn.DataParallel) else model
+    export_final(os.path.join(args.checkpoint_dir, f"{name}_export.pth"),
+                 core_model.state_dict(), phase=f"part1-stage{args.stage}",
+                 progress={'step': step},
+                 source=resume_path or args.restore_ckpt, args=vars(args))
+
     if device == 'cuda':
         # The spec asks for this before committing to its batch sizes:
         # "verify against actual VRAM via torch.cuda.max_memory_allocated()".
         peak = torch.cuda.max_memory_allocated() / 1024 ** 3
         print(f"peak VRAM: {peak:.2f} GiB at batch_size={batch_size} crop={crop}")
 
+    print("")
     print(f"stage {args.stage} complete -> {final}")
-    if args.stage == 'C':
-        print("This is Part 1's output. Load it into model.flownet in "
-              "train/qvi_960.py with strict=False.")
+    print(f"Hand {name}_export.pth to Part 2:")
+    print(f"    python train/qvi_960.py --trainset_root <QVI-960> \\")
+    print(f"        --rfr_ckpt {os.path.join(args.checkpoint_dir, name + '_export.pth')}")
 
 
 def report_dead_parameters(model):
@@ -646,46 +661,6 @@ def report_dead_parameters(model):
           "report_dead_parameters() in this file.")
 
 
-def latest_step_checkpoint(checkpoint_dir, name):
-    """Newest ``<name>_<step>.pth`` in the directory, or None.
-
-    Only the numbered periodic saves are considered -- the unnumbered final
-    ``<name>.pth`` carries no step to resume from.
-    """
-    best = None
-    for path in glob.glob(os.path.join(checkpoint_dir, f"{name}_*.pth")):
-        stem = os.path.splitext(os.path.basename(path))[0]
-        suffix = stem[len(name) + 1:]
-        if suffix.isdigit():
-            step = int(suffix)
-            if best is None or step > best[0]:
-                best = (step, path)
-    return best[1] if best else None
-
-
-def prune_checkpoints(checkpoint_dir, name, keep_last):
-    """Delete all but the newest ``keep_last`` periodic checkpoints.
-
-    Part 1 writes one every --save_freq steps; at the spec's 120k steps and
-    save_freq 5000 that is 24 files of ~95 MB. Parts 2 and 3 are worse (one
-    per epoch). Unbounded growth is both a cost and a disk-full crash risk on
-    a paid volume, so the older ones are dropped once a newer save lands.
-    """
-    if keep_last <= 0:
-        return
-    entries = []
-    for path in glob.glob(os.path.join(checkpoint_dir, f"{name}_*.pth")):
-        stem = os.path.splitext(os.path.basename(path))[0]
-        suffix = stem[len(name) + 1:]
-        if suffix.isdigit():
-            entries.append((int(suffix), path))
-    for _, path in sorted(entries, reverse=True)[keep_last:]:
-        try:
-            os.remove(path)
-        except OSError as exc:                      # noqa: PERF203
-            print(f"  WARNING: could not prune {path}: {exc}")
-
-
 def save(path, model, optimizer, scheduler, scaler, step, args, cfg):
     """One file per checkpoint, holding every submodule reachable from the model.
 
@@ -693,7 +668,7 @@ def save(path, model, optimizer, scheduler, scaler, step, args, cfg):
     the rest — ``state_dict()`` covers nested submodules, so as long as the FPN
     is nested (``build_model`` enforces that) one file is complete.
     """
-    torch.save({
+    atomic_save({
         'model': model.state_dict(),
         'optimizer': optimizer.state_dict(),
         'scheduler': scheduler.state_dict(),

@@ -66,6 +66,10 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
+from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
+                              export_final, extract_state,
+                              load_newest_valid, numbered_checkpoints,
+                              prune_checkpoints)
 from train.losses import frame_l1_loss, psnr                     # noqa: E402
 from train.roi_texture import roi_map_from_pair                  # noqa: E402
 
@@ -267,7 +271,8 @@ def build_model(args, device):
     # everywhere else.
     if args.rfr_ckpt:
         ckpt = torch.load(args.rfr_ckpt, map_location=device, weights_only=False)
-        state = ckpt.get('model', ckpt)
+        state = extract_state(ckpt)
+        describe_loaded(args.rfr_ckpt, ckpt)
         result = model.flownet.load_state_dict(state, strict=False)
         print(f"  loaded {args.rfr_ckpt} into flownet")
         if result.missing_keys:
@@ -409,15 +414,17 @@ def main():
 
     nonfinite = 0
     start_epoch = 0
-    resume_path = args.resume or (None if args.no_auto_resume
-                                  else latest_checkpoint(args.checkpoint_dir))
+    candidates = ([args.resume] if args.resume
+                  else ([] if args.no_auto_resume
+                        else numbered_checkpoints(args.checkpoint_dir)))
+    resume_path, ckpt = load_newest_valid(candidates, device)
     if resume_path:
-        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         core.load_state_dict(ckpt['state_dict'], strict=True)
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
         start_epoch = ckpt['epoch'] + 1
         print(f"  resumed {resume_path}; continuing from epoch {start_epoch}")
+        describe_loaded(resume_path, ckpt)
 
     for epoch in range(start_epoch, args.epochs):
         model.train()
@@ -488,7 +495,7 @@ def main():
         # Per-epoch, after the epoch — MultiStepLR counts epochs, not steps.
         scheduler.step()
 
-        torch.save({
+        atomic_save({
             'state_dict': core.state_dict(),   # all 4 submodules, one file
             'optimizer': optimizer.state_dict(),
             'scheduler': scheduler.state_dict(),
@@ -500,8 +507,14 @@ def main():
     if device == 'cuda':
         print(f"peak VRAM: {torch.cuda.max_memory_allocated() / 1024 ** 3:.2f} GiB "
               f"at batch_size={args.batch_size}")
-    print(f"Part 2 complete. Load {args.checkpoint_dir}/{args.epochs - 1}.pth "
-          f"into train/atd_12k.py with strict=True.")
+    export_path = os.path.join(args.checkpoint_dir, 'roidai_part2.pth')
+    export_final(export_path, core.state_dict(), phase='part2-qvi960',
+                 progress={'epoch': args.epochs - 1},
+                 source=resume_path or args.rfr_ckpt, args=vars(args))
+    print("")
+    print("Part 2 complete. Hand roidai_part2.pth to Part 3:")
+    print(f"    python train/atd_12k.py --trainset_root <ATD train_10k> \\")
+    print(f"        --flow_root <SGM flows> --part2_ckpt {export_path}")
 
 
 @torch.no_grad()
@@ -521,38 +534,6 @@ def evaluate(model, loader, device, args):
         n += 1
     model.train()
     return l1_total / max(n, 1), psnr_total / max(n, 1)
-
-
-def latest_checkpoint(checkpoint_dir):
-    """Highest-numbered ``<epoch>.pth`` in the directory, or None."""
-    paths = glob.glob(os.path.join(checkpoint_dir, '*.pth'))
-    epochs = []
-    for p in paths:
-        stem = os.path.splitext(os.path.basename(p))[0]
-        if stem.isdigit():
-            epochs.append((int(stem), p))
-    return max(epochs)[1] if epochs else None
-
-
-def prune_checkpoints(checkpoint_dir, keep_last):
-    """Delete all but the newest ``keep_last`` ``<epoch>.pth`` checkpoints.
-
-    One checkpoint per epoch is written. Part 2's 200 epochs at ~135 MB is
-    ~26 GB and Part 3's 50 at ~166 MB is ~8 GB, none of it pruned -- a real
-    cost on a paid volume and a disk-full crash risk mid-run.
-    """
-    if keep_last <= 0:
-        return
-    entries = []
-    for path in glob.glob(os.path.join(checkpoint_dir, '*.pth')):
-        stem = os.path.splitext(os.path.basename(path))[0]
-        if stem.isdigit():
-            entries.append((int(stem), path))
-    for _, path in sorted(entries, reverse=True)[keep_last:]:
-        try:
-            os.remove(path)
-        except OSError as exc:                      # noqa: PERF203
-            print(f"  WARNING: could not prune {path}: {exc}")
 
 
 if __name__ == '__main__':

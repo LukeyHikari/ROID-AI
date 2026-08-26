@@ -66,7 +66,10 @@ if _ROOT not in sys.path:
 
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
 from train.losses import frame_l1_loss, psnr                     # noqa: E402
-from train.qvi_960 import latest_checkpoint                      # noqa: E402
+from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
+                              export_final, extract_state,
+                              load_newest_valid, numbered_checkpoints,
+                              prune_checkpoints)
 from train.roi_texture import roi_map_from_pair                  # noqa: E402
 
 # docs/training_pipeline.md, Part 3 table [LOCKED]
@@ -245,11 +248,12 @@ def build_model(args, device):
 
     if args.part2_ckpt:
         ckpt = torch.load(args.part2_ckpt, map_location=device, weights_only=False)
-        state = ckpt.get('state_dict', ckpt)
+        state = extract_state(ckpt)
+        describe_loaded(args.part2_ckpt, ckpt)
         # strict=True: Part 2's output holds all four submodules, so any
         # mismatch here means the wrong checkpoint, not an expected gap.
         model.load_state_dict(state, strict=True)
-        print(f"  loaded {args.part2_ckpt} (epoch {ckpt.get('epoch', '?')})")
+        print(f"  loaded {args.part2_ckpt}")
     else:
         print("  WARNING: --part2_ckpt not given; fine-tuning from random "
               "weights at lr=1e-6 will not converge.")
@@ -375,14 +379,16 @@ def main():
 
     nonfinite = 0
     start_epoch = 0
-    resume_path = args.resume or (None if args.no_auto_resume
-                                  else latest_checkpoint(args.checkpoint_dir))
+    candidates = ([args.resume] if args.resume
+                  else ([] if args.no_auto_resume
+                        else numbered_checkpoints(args.checkpoint_dir)))
+    resume_path, ckpt = load_newest_valid(candidates, device)
     if resume_path:
-        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         core.load_state_dict(ckpt['state_dict'], strict=True)
         optimizer.load_state_dict(ckpt['optimizer'])
         start_epoch = ckpt['epoch'] + 1
         print(f"  resumed {resume_path}; continuing from epoch {start_epoch}")
+        describe_loaded(resume_path, ckpt)
 
     for epoch in range(start_epoch, args.epochs):
         model.train()
@@ -449,7 +455,7 @@ def main():
         with open(args.log_file, 'a') as f:
             f.write(line + '\n')
 
-        torch.save({
+        atomic_save({
             'state_dict': core.state_dict(),
             'optimizer': optimizer.state_dict(),
             'epoch': epoch,
@@ -460,8 +466,13 @@ def main():
     if device == 'cuda':
         print(f"peak VRAM: {torch.cuda.max_memory_allocated() / 1024 ** 3:.2f} GiB "
               f"at batch_size={args.batch_size}")
-    print(f"Part 3 complete — {args.checkpoint_dir}/{args.epochs - 1}.pth is the "
-          f"final model for evaluation/inference.")
+    export_path = os.path.join(args.checkpoint_dir, 'roidai_final.pth')
+    export_final(export_path, core.state_dict(), phase='part3-atd12k',
+                 progress={'epoch': args.epochs - 1},
+                 source=resume_path or args.part2_ckpt, args=vars(args))
+    print("")
+    print(f"Part 3 complete -- {export_path} is the final model for "
+          f"evaluation/inference.")
 
 
 @torch.no_grad()
@@ -482,27 +493,6 @@ def evaluate(model, loader, device, args):
         n += 1
     model.train()
     return l1_total / max(n, 1), psnr_total / max(n, 1)
-
-
-def prune_checkpoints(checkpoint_dir, keep_last):
-    """Delete all but the newest ``keep_last`` ``<epoch>.pth`` checkpoints.
-
-    One checkpoint per epoch is written. Part 2's 200 epochs at ~135 MB is
-    ~26 GB and Part 3's 50 at ~166 MB is ~8 GB, none of it pruned -- a real
-    cost on a paid volume and a disk-full crash risk mid-run.
-    """
-    if keep_last <= 0:
-        return
-    entries = []
-    for path in glob.glob(os.path.join(checkpoint_dir, '*.pth')):
-        stem = os.path.splitext(os.path.basename(path))[0]
-        if stem.isdigit():
-            entries.append((int(stem), path))
-    for _, path in sorted(entries, reverse=True)[keep_last:]:
-        try:
-            os.remove(path)
-        except OSError as exc:                      # noqa: PERF203
-            print(f"  WARNING: could not prune {path}: {exc}")
 
 
 if __name__ == '__main__':
