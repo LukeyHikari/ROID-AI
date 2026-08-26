@@ -184,7 +184,7 @@ class FlowAugmentor:
         return img1, img2
 
     # -- spatial ------------------------------------------------------------
-    def spatial_transform(self, img1, img2, flow):
+    def spatial_transform(self, img1, img2, flow, roi_fn=None):
         ht, wd = img1.shape[:2]
         # Clamp so the crop always fits after rescaling; +8 is RAFT's margin.
         min_scale = np.maximum((self.crop_size[0] + 8) / float(ht),
@@ -216,17 +216,31 @@ class FlowAugmentor:
                 img2 = img2[::-1, :]
                 flow = flip_flow_vertical(flow)
 
+        # ROI map on the SCALED, FLIPPED frame -- before the crop. Same
+        # reasoning as TripletAugmentor: roi_p1.normalize_sigmoid z-scores per
+        # image, so a map built on the crop is normalised to that crop and
+        # carries no absolute texture. It matters more here than it looks,
+        # because Stage A scales by up to 2x, leaving the crop as little as 23%
+        # of the frame -- and because roi_scale/roi_bias are trained almost
+        # only in Part 1 (Part 2 freezes flownet, Part 3 runs at lr 1e-6).
+        # Measured per-crop ROI mean spread: 0.026 computing after the crop,
+        # against 0.179 computing before it.
+        roi = roi_fn(img1, img2) if roi_fn is not None else None
+
         y0 = np.random.randint(0, img1.shape[0] - self.crop_size[0] + 1)
         x0 = np.random.randint(0, img1.shape[1] - self.crop_size[1] + 1)
         sl = (slice(y0, y0 + self.crop_size[0]), slice(x0, x0 + self.crop_size[1]))
-        return img1[sl], img2[sl], flow[sl]
+        if roi is not None:
+            roi = roi[(slice(None),) + sl]
+        return img1[sl], img2[sl], flow[sl], roi
 
-    def __call__(self, img1, img2, flow, valid=None):
+    def __call__(self, img1, img2, flow, valid=None, roi_fn=None):
         img1, img2 = self.color_transform(img1, img2)
         img1, img2 = self.eraser_transform(img1, img2)
-        img1, img2, flow = self.spatial_transform(img1, img2, flow)
+        img1, img2, flow, roi = self.spatial_transform(img1, img2, flow, roi_fn)
         return (np.ascontiguousarray(img1), np.ascontiguousarray(img2),
-                np.ascontiguousarray(flow), None)
+                np.ascontiguousarray(flow), None,
+                None if roi is None else np.ascontiguousarray(roi))
 
 
 class SparseFlowAugmentor(FlowAugmentor):
@@ -276,7 +290,7 @@ class SparseFlowAugmentor(FlowAugmentor):
         valid_img[yy[keep], xx[keep]] = 1
         return flow_img, valid_img
 
-    def spatial_transform(self, img1, img2, flow, valid):
+    def spatial_transform(self, img1, img2, flow, valid, roi_fn=None):
         ht, wd = img1.shape[:2]
         min_scale = np.maximum((self.crop_size[0] + 8) / float(ht),
                                (self.crop_size[1] + 8) / float(wd))
@@ -299,6 +313,9 @@ class SparseFlowAugmentor(FlowAugmentor):
             flow = flip_flow_horizontal(flow)
             valid = valid[:, ::-1]
 
+        # ROI map before the crop -- see FlowAugmentor.spatial_transform.
+        roi = roi_fn(img1, img2) if roi_fn is not None else None
+
         # RAFT allows the crop to overhang the frame on sparse datasets (KITTI's
         # useful annotation sits low and centre), then clamps back inside.
         margin_y, margin_x = 20, 50
@@ -309,15 +326,19 @@ class SparseFlowAugmentor(FlowAugmentor):
         x0 = int(np.clip(x0, 0, img1.shape[1] - self.crop_size[1]))
 
         sl = (slice(y0, y0 + self.crop_size[0]), slice(x0, x0 + self.crop_size[1]))
-        return img1[sl], img2[sl], flow[sl], valid[sl]
+        if roi is not None:
+            roi = roi[(slice(None),) + sl]
+        return img1[sl], img2[sl], flow[sl], valid[sl], roi
 
-    def __call__(self, img1, img2, flow, valid):
+    def __call__(self, img1, img2, flow, valid, roi_fn=None):
         img1, img2 = self.color_transform(img1, img2)
         img1, img2 = self.eraser_transform(img1, img2)
-        img1, img2, flow, valid = self.spatial_transform(img1, img2, flow, valid)
+        img1, img2, flow, valid, roi = self.spatial_transform(
+            img1, img2, flow, valid, roi_fn)
         return (np.ascontiguousarray(img1), np.ascontiguousarray(img2),
                 np.ascontiguousarray(flow),
-                np.ascontiguousarray(valid.astype(np.float32)))
+                np.ascontiguousarray(valid.astype(np.float32)),
+                None if roi is None else np.ascontiguousarray(roi))
 
 
 # ---------------------------------------------------------------------------

@@ -59,10 +59,22 @@ save paths for `fpn` vs `flownet` vs `feat_ext` vs `synnet`. One file per checkp
 Standalone `RFR` object training (no `AnimeInterp` wrapper exists yet at this stage -- do not
 instantiate `feat_ext`/`synnet` until Part 2).
 
-Dataloader order (all 3 stages): raw image pair -> RAFT spatial augmentation (scale/crop/flip)
--> THEN compute FPN features + Gabor ROI map from the augmented images. Do not compute FPN/ROI
-before augmentation. Raw pre-augmentation image is discarded after augmentation -- do not feed
-both raw and augmented versions through the model.
+Dataloader order (all 3 stages): raw image pair -> RAFT spatial augmentation (scale/flip)
+-> Gabor ROI map -> THEN crop. FPN features are computed inside the model, downstream of the
+same augmented crop. Raw pre-augmentation image is discarded -- do not feed both raw and
+augmented versions through the model.
+
+`[REFINED]` The ROI map is built after the scale/flip but **before the crop**, and is then
+cropped with the images (`FlowAugmentor.spatial_transform`). It is still computed from the
+augmented images, as this doc requires -- the crop is simply applied to it too. The reason is
+that `roi_p1.normalize_sigmoid` z-scores per image, so a map built on the crop is normalised
+against that crop and carries no absolute texture information. It matters more in Part 1 than
+it looks: Stage A scales by up to 2x, leaving the crop as little as 23% of the frame, and
+`roi_scale`/`roi_bias` are trained almost exclusively here (Part 2 freezes `flownet`, Part 3
+runs at lr 1e-6). Measured per-crop ROI mean spread over 40 augmented crops: **0.026 computing
+after the crop, 0.245 computing before it.** The same ordering applies in Parts 2-3 via
+`TripletAugmentor` (spread 0.003 -> 0.179), so all three phases and inference now train the
+gate on the same statistics.
 
 Trainable this phase `[CORRECTED -- see fpn_levels.md]`: RFR's ConvGRU/refinement stack, and
 **only `lateral4`, `lateral5`, `out4`** of the FPN -- not all of lateral1-5/out1-5, as this doc

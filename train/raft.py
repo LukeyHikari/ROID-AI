@@ -84,7 +84,7 @@ from models.sw_sgm.shared_vgg import SharedVgg19                # noqa: E402
 from train.augmentor import FlowAugmentor, SparseFlowAugmentor  # noqa: E402
 from train.eval_flow import VALIDATORS                          # noqa: E402
 from train.losses import sequence_flow_loss                     # noqa: E402
-from train.roi_texture import roi_tensor_from_pair              # noqa: E402
+from train.roi_texture import roi_map_from_pair                 # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -178,10 +178,16 @@ class FlowPairDataset(Dataset):
         valid = (np.asarray(item[3], dtype=np.float32)
                  if self.sparse and len(item) > 3 else None)
 
-        img1, img2, flow, valid = self.augmentor(img1, img2, flow, valid)
+        # The ROI map is built inside the augmentor, on the scaled/flipped
+        # frame and before the crop, then cropped with the images -- see
+        # FlowAugmentor.spatial_transform. Still "from the augmented images"
+        # as the spec requires; the crop is just applied to it too, so the
+        # z-score is over the frame rather than over the crop.
+        img1, img2, flow, valid, roi = self.augmentor(
+            img1, img2, flow, valid,
+            roi_fn=roi_map_from_pair if self.use_roi else None)
 
-        # Spec order: ROI is computed from the augmented images, never before.
-        roi = (roi_tensor_from_pair(img1, img2) if self.use_roi
+        roi = (torch.from_numpy(roi) if roi is not None
                else torch.zeros(1, *img1.shape[:2], dtype=torch.float32))
 
         if valid is None:
