@@ -72,6 +72,7 @@ import time
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
@@ -465,10 +466,36 @@ def main():
               f"fresh optimizer")
 
     def flow_fn(image1, image2, roi):
-        """Final-flow closure for train/eval_flow.py."""
+        """Final-flow closure for train/eval_flow.py.
+
+        FPNRFR's return shape depends on BOTH `requires_sq_flow` and
+        train/eval mode -- three cases, documented on its `forward`:
+
+            requires_sq_flow=False, either mode -> (f12, f12_init, error21)
+            requires_sq_flow=True,  train()     -> [p_0 .. p_T]
+            requires_sq_flow=True,  eval()      -> ([p_T], f12_init)
+
+        `run_validation` puts the model in eval, so Part 1 hits the third
+        case -- where the last element is `f12_init`, which is None because
+        Part 1 always passes flow_init=None. A blanket `preds[-1]` therefore
+        returned None and every validation raised on `.shape`. Dispatch on the
+        flag and the mode instead of guessing from the structure: the first
+        and second cases are both sequences of tensors and cannot be told
+        apart by shape alone.
+        """
         preds = model(image1, image2, roi_texture_map=roi,
                       iters=args.iters, flow_init=None)
-        return preds[-1] if isinstance(preds, (list, tuple)) else preds
+        if torch.is_tensor(preds):
+            return preds
+        # requires_sq_flow lives on the model's RFRArgs, NOT on the argparse
+        # namespace -- reading it off `args` silently yields False and sends
+        # every call down the wrong branch.
+        core = model.module if isinstance(model, nn.DataParallel) else model
+        if not getattr(core.args, 'requires_sq_flow', False):
+            return preds[0]                       # (f12, f12_init, error21)
+        if core.training:
+            return preds[-1]                      # [p_0 .. p_T]
+        return preds[0][-1]                       # ([p_T], f12_init)
 
     def run_validation():
         model.eval()

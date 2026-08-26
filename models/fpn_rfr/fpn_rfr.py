@@ -569,8 +569,24 @@ class FPNRFR(nn.Module):
             flow_init_resize = flow_init_resize * init_scale
 
             if not getattr(self.args, 'not_use_rfr_mask', False):
+                # ErrorAttention runs on [-1, 1] images, NOT the [0, 255] the
+                # rest of this module takes. Baseline fed the whole RFR
+                # `(I - 0.5) / 0.5`; here the images arrive in [0, 255] because
+                # VGG-19 and the correlation path need that, so the conversion
+                # happens at this one boundary.
+                #
+                # It is not cosmetic. With [0, 255] inputs, attn_in reaches
+                # |346| and ErrorAttention's output |35.6|, so
+                # `gate = exp(-a**2)` underflows: measured mean gate 8.2e-02
+                # with only 32% of pixels above 1e-6. That nullifies most of
+                # the coarse SGM flow at initialization -- the whole point of
+                # Part 3 -- and zeroes the gradient back into attention2, so it
+                # never trains its way out. It also mismatches the warm-started
+                # attention2 weights, which AnimeInterp trained on [-1, 1].
                 im18 = F.interpolate(image1, size=(h8, w8), mode='bilinear', align_corners=False)
                 im28 = F.interpolate(image2, size=(h8, w8), mode='bilinear', align_corners=False)
+                im18 = im18 / 127.5 - 1.0
+                im28 = im28 / 127.5 - 1.0
 
                 warp21 = backwarp(im28, flow_init_resize)
                 error21 = torch.sum(torch.abs(warp21 - im18), dim=1, keepdim=True)
