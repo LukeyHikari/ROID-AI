@@ -106,9 +106,10 @@ class AniTripletWithSGMFlow(Dataset):
 
     def __init__(self, trainset_root, flow_root, resize=TRAIN_SIZE,
                  crop_size=TRAIN_CROP, train=True, flow_names=FLOW_NAMES,
-                 use_roi=True):
+                 use_roi=True, allow_partial_flow=False):
         self.train = train
         self.use_roi = use_roi
+        self.allow_partial_flow = allow_partial_flow
         self.flow_names = tuple(flow_names)
         self.augmentor = TripletAugmentor(resize=resize, crop_size=crop_size,
                                           train=train)
@@ -137,9 +138,20 @@ class AniTripletWithSGMFlow(Dataset):
             self.samples.append((frames, flow_paths))
 
         if missing_flow:
-            print(f"  WARNING: {missing_flow} clips skipped — no precomputed SGM "
-                  f"flow under {flow_root}. Part 3 requires it; run SGM over "
-                  f"those clips before treating this training run as complete.")
+            # A one-line warning scrolls past. Silently training Part 3 on the
+            # fraction of clips whose SGM flow happened to finish is the kind
+            # of thing discovered only when the results look wrong, so it has
+            # to be opted into.
+            msg = (f"{missing_flow} of {len(clip_dirs)} clips have no "
+                   f"precomputed SGM flow under {flow_root} "
+                   f"({len(self.samples)} usable).")
+            if not allow_partial_flow:
+                raise SystemExit(
+                    msg + " Finish the SGM preprocessing run, or pass "
+                    "--allow_partial_flow to train on the subset deliberately."
+                )
+            print(f"  WARNING: {msg} Training on the subset "
+                  f"(--allow_partial_flow).")
         if not self.samples:
             raise SystemExit(
                 f"no clips with both frames and SGM flow. Expected flow files "
@@ -167,6 +179,27 @@ class AniTripletWithSGMFlow(Dataset):
         return flow
 
     def __getitem__(self, index):
+        """Read a sample, stepping past unreadable ones.
+
+        A raise here propagates out of the DataLoader worker and kills the
+        whole run. Across tens of thousands of files and hundreds of epochs a
+        single truncated JPEG would otherwise end a multi-hour job, so a bad
+        sample is reported once and the next index is tried instead. Repeated
+        failures still abort -- that is a broken dataset, not one bad file.
+        """
+        for offset in range(self.READ_RETRIES):
+            try:
+                return self._read_sample((index + offset) % len(self))
+            except Exception as exc:                # noqa: BLE001
+                print(f"  WARNING: unreadable sample {(index + offset) % len(self)} "
+                      f"({type(exc).__name__}: {exc}); trying the next one")
+        raise RuntimeError(
+            f"{self.READ_RETRIES} consecutive unreadable samples from index "
+            f"{index}. The dataset is damaged, not merely missing one file.")
+
+    READ_RETRIES = 5
+
+    def _read_sample(self, index):
         frames, flow_paths = self.samples[index]
         triplet = [self._read_rgb(p) for p in frames]
         f13 = self._read_flow(flow_paths[0])
@@ -284,8 +317,16 @@ def main():
 
     ap.add_argument('--num_workers', type=int, default=8)
     ap.add_argument('--no_roi', action='store_true', help='ablation')
+    ap.add_argument('--allow_partial_flow', action='store_true',
+                    help='train even though some clips lack SGM flow (default: '
+                         'refuse, so an unfinished preprocessing run is not '
+                         'mistaken for a complete dataset)')
     ap.add_argument('--log_file', default='train_atd12k.log')
     ap.add_argument('--seed', type=int, default=1234)
+    ap.add_argument('--max_nonfinite', type=int, default=20,
+                    help='abort after this many non-finite losses')
+    ap.add_argument('--keep_last', type=int, default=5,
+                    help='epoch checkpoints to retain (0 = keep all)')
     args = ap.parse_args()
 
     crop = tuple(args.crop)
@@ -307,7 +348,7 @@ def main():
     trainset = AniTripletWithSGMFlow(
         args.trainset_root, args.flow_root, resize=tuple(args.resize),
         crop_size=crop, train=True, flow_names=args.flow_names,
-        use_roi=not args.no_roi)
+        use_roi=not args.no_roi, allow_partial_flow=args.allow_partial_flow)
     trainloader = DataLoader(trainset, batch_size=args.batch_size, shuffle=True,
                              num_workers=args.num_workers, drop_last=True,
                              pin_memory=(device == 'cuda'),
@@ -319,7 +360,8 @@ def main():
         valset = AniTripletWithSGMFlow(
             args.valset_root, args.val_flow_root or args.flow_root,
             resize=tuple(args.resize), crop_size=crop, train=False,
-            flow_names=args.flow_names, use_roi=not args.no_roi)
+            flow_names=args.flow_names, use_roi=not args.no_roi,
+            allow_partial_flow=args.allow_partial_flow)
         valloader = DataLoader(valset, batch_size=args.batch_size, shuffle=False,
                                num_workers=args.num_workers,
                                pin_memory=(device == 'cuda'))
@@ -331,6 +373,7 @@ def main():
 
     optimizer = optim.Adam(params, lr=args.lr)   # no weight decay, no scheduler
 
+    nonfinite = 0
     start_epoch = 0
     resume_path = args.resume or (None if args.no_auto_resume
                                   else latest_checkpoint(args.checkpoint_dir))
@@ -357,6 +400,24 @@ def main():
 
             output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi)
             loss = frame_l1_loss(output[0], IT)
+
+            # A non-finite loss poisons every weight on backward, after which
+            # training keeps reporting "success" while every checkpoint written
+            # is NaN. Drop the batch; abort if it persists, which means the run
+            # is diverging rather than hitting one bad sample.
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                optimizer.zero_grad(set_to_none=True)
+                print("")
+                print(f"  WARNING: non-finite loss, epoch {epoch} batch {i} "
+                      f"({nonfinite}/{args.max_nonfinite}); batch skipped")
+                if nonfinite >= args.max_nonfinite:
+                    raise SystemExit(
+                        f"aborting: {nonfinite} non-finite losses. The run is "
+                        f"diverging -- lower --lr or inspect the data rather "
+                        f"than continuing into NaN checkpoints.")
+                continue
+
             # Scale so the accumulated gradient matches what one large batch
             # would have produced -- backward() sums, and the loss is a mean.
             (loss / args.accum_steps).backward()
@@ -394,6 +455,7 @@ def main():
             'epoch': epoch,
             'args': vars(args),
         }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"))
+        prune_checkpoints(args.checkpoint_dir, args.keep_last)
 
     if device == 'cuda':
         print(f"peak VRAM: {torch.cuda.max_memory_allocated() / 1024 ** 3:.2f} GiB "
@@ -420,6 +482,27 @@ def evaluate(model, loader, device, args):
         n += 1
     model.train()
     return l1_total / max(n, 1), psnr_total / max(n, 1)
+
+
+def prune_checkpoints(checkpoint_dir, keep_last):
+    """Delete all but the newest ``keep_last`` ``<epoch>.pth`` checkpoints.
+
+    One checkpoint per epoch is written. Part 2's 200 epochs at ~135 MB is
+    ~26 GB and Part 3's 50 at ~166 MB is ~8 GB, none of it pruned -- a real
+    cost on a paid volume and a disk-full crash risk mid-run.
+    """
+    if keep_last <= 0:
+        return
+    entries = []
+    for path in glob.glob(os.path.join(checkpoint_dir, '*.pth')):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if stem.isdigit():
+            entries.append((int(stem), path))
+    for _, path in sorted(entries, reverse=True)[keep_last:]:
+        try:
+            os.remove(path)
+        except OSError as exc:                      # noqa: PERF203
+            print(f"  WARNING: could not prune {path}: {exc}")
 
 
 if __name__ == '__main__':

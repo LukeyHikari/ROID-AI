@@ -193,6 +193,27 @@ class QVI960(Dataset):
         return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     def __getitem__(self, index):
+        """Read a sample, stepping past unreadable ones.
+
+        A raise here propagates out of the DataLoader worker and kills the
+        whole run. Across tens of thousands of files and hundreds of epochs a
+        single truncated JPEG would otherwise end a multi-hour job, so a bad
+        sample is reported once and the next index is tried instead. Repeated
+        failures still abort -- that is a broken dataset, not one bad file.
+        """
+        for offset in range(self.READ_RETRIES):
+            try:
+                return self._read_sample((index + offset) % len(self))
+            except Exception as exc:                # noqa: BLE001
+                print(f"  WARNING: unreadable sample {(index + offset) % len(self)} "
+                      f"({type(exc).__name__}: {exc}); trying the next one")
+        raise RuntimeError(
+            f"{self.READ_RETRIES} consecutive unreadable samples from index "
+            f"{index}. The dataset is damaged, not merely missing one file.")
+
+    READ_RETRIES = 5
+
+    def _read_sample(self, index):
         p0, p1, targets = self.samples[index]
         # Random target in train mode -- over 200 epochs every target is drawn
         # many times, and `t` varies within and across epochs. Validation takes
@@ -341,6 +362,10 @@ def main():
     ap.add_argument('--no_roi', action='store_true', help='ablation')
     ap.add_argument('--log_file', default='train_qvi960.log')
     ap.add_argument('--seed', type=int, default=1234)
+    ap.add_argument('--max_nonfinite', type=int, default=20,
+                    help='abort after this many non-finite losses')
+    ap.add_argument('--keep_last', type=int, default=5,
+                    help='epoch checkpoints to retain (0 = keep all)')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -382,6 +407,7 @@ def main():
     scheduler = optim.lr_scheduler.MultiStepLR(optimizer, milestones=args.milestones,
                                                gamma=LR_GAMMA)
 
+    nonfinite = 0
     start_epoch = 0
     resume_path = args.resume or (None if args.no_auto_resume
                                   else latest_checkpoint(args.checkpoint_dir))
@@ -410,6 +436,24 @@ def main():
 
             output = forward_model(model, I0, I1, t, roi)
             loss = frame_l1_loss(output[0], IT)   # single L1, no sequence loss
+
+            # A non-finite loss poisons every weight on backward, after which
+            # training keeps reporting "success" while every checkpoint written
+            # is NaN. Drop the batch; abort if it persists, which means the run
+            # is diverging rather than hitting one bad sample.
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                optimizer.zero_grad(set_to_none=True)
+                print("")
+                print(f"  WARNING: non-finite loss, epoch {epoch} batch {i} "
+                      f"({nonfinite}/{args.max_nonfinite}); batch skipped")
+                if nonfinite >= args.max_nonfinite:
+                    raise SystemExit(
+                        f"aborting: {nonfinite} non-finite losses. The run is "
+                        f"diverging -- lower --lr or inspect the data rather "
+                        f"than continuing into NaN checkpoints.")
+                continue
+
             # Scale so the accumulated gradient matches what one large batch
             # would have produced -- backward() sums, and the loss is a mean.
             (loss / args.accum_steps).backward()
@@ -451,6 +495,7 @@ def main():
             'epoch': epoch,
             'args': vars(args),
         }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"))
+        prune_checkpoints(args.checkpoint_dir, args.keep_last)
 
     if device == 'cuda':
         print(f"peak VRAM: {torch.cuda.max_memory_allocated() / 1024 ** 3:.2f} GiB "
@@ -487,6 +532,27 @@ def latest_checkpoint(checkpoint_dir):
         if stem.isdigit():
             epochs.append((int(stem), p))
     return max(epochs)[1] if epochs else None
+
+
+def prune_checkpoints(checkpoint_dir, keep_last):
+    """Delete all but the newest ``keep_last`` ``<epoch>.pth`` checkpoints.
+
+    One checkpoint per epoch is written. Part 2's 200 epochs at ~135 MB is
+    ~26 GB and Part 3's 50 at ~166 MB is ~8 GB, none of it pruned -- a real
+    cost on a paid volume and a disk-full crash risk mid-run.
+    """
+    if keep_last <= 0:
+        return
+    entries = []
+    for path in glob.glob(os.path.join(checkpoint_dir, '*.pth')):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if stem.isdigit():
+            entries.append((int(stem), path))
+    for _, path in sorted(entries, reverse=True)[keep_last:]:
+        try:
+            os.remove(path)
+        except OSError as exc:                      # noqa: PERF203
+            print(f"  WARNING: could not prune {path}: {exc}")
 
 
 if __name__ == '__main__':

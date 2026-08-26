@@ -261,6 +261,26 @@ Output: final trained model for evaluation/inference.
 
 ---
 
+## Operational safeguards (long unattended runs)
+
+Added after a pre-training audit, because every one of these failures is silent
+or expensive on a paid pod. All are on by default; each has an opt-out.
+
+| Safeguard | Behaviour | Flag |
+|---|---|---|
+| Auto-resume, Part 1 | `raft.py` now resumes the newest `<name>_<step>.pth` automatically, like Parts 2/3. Previously a preempted pod that relaunched the same command silently restarted from step 0 via `--restore_ckpt`, with a normal-looking log. | `--no_auto_resume` |
+| Non-finite loss guard | The batch is dropped and counted; the run aborts after N. Without it a NaN loss poisons every weight on `backward`, and training reports success for hours while writing NaN checkpoints. Flow divergence is a live risk here -- see `upstream_flow_issue_report.md`. | `--max_nonfinite` (default 20) |
+| Validation cannot kill training | `run_validation()` is wrapped; a bad dataset root or torchvision problem at step 5000 logs a warning instead of discarding the run. | -- |
+| Unreadable-sample retry | A dataset read steps past a corrupt file and tries the next index, aborting only after 5 consecutive failures. One truncated JPEG among tens of thousands would otherwise end a multi-hour job from inside a DataLoader worker. | `READ_RETRIES` |
+| Checkpoint pruning | Only the newest N periodic checkpoints are kept; the final `<name>.pth` is never pruned. Unpruned, Part 2 writes ~26 GB (135 MB x 200 epochs), Part 3 ~8 GB, Part 1 ~2 GB. | `--keep_last` (default 5, 0 = keep all) |
+| Partial SGM refused | Part 3 refuses to start when any clip lacks precomputed flow, rather than warning once and training on whatever subset finished. | `--allow_partial_flow` |
+
+Not fixed, known: `eval_flow.py` pads images but not the ROI map, so Part 1's
+validation ROI is slightly misaligned by the internal resize. Metric noise
+only, no crash, and it does not affect training.
+
+---
+
 ## Open items -- do not resolve unilaterally in implementation
 
 - `[PENDING]` GPU/hardware target not finalized -- batch sizes in this doc assume 80GB-class GPU

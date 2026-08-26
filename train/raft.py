@@ -65,6 +65,7 @@ effective batch size rather than silently training at a different one.
 """
 
 import argparse
+import glob
 import os
 import sys
 import time
@@ -339,7 +340,10 @@ def main():
     ap.add_argument('--restore_ckpt', default=None,
                     help='previous stage checkpoint (weights only)')
     ap.add_argument('--resume', default=None,
-                    help='resume this stage, restoring optimizer/scheduler/step')
+                    help='resume this stage, restoring optimizer/scheduler/step '
+                         '(default: newest <name>_<step>.pth in --checkpoint_dir)')
+    ap.add_argument('--no_auto_resume', action='store_true',
+                    help='start fresh even if a checkpoint for this stage exists')
 
     # dataset roots — deliberately unset by default; see docs/training_pipeline.md
     ap.add_argument('--chairs_root', default=None)
@@ -376,6 +380,11 @@ def main():
     ap.add_argument('--val_samples', type=int, default=None,
                     help='cap validation samples (quick checks)')
     ap.add_argument('--seed', type=int, default=1234)
+    ap.add_argument('--max_nonfinite', type=int, default=20,
+                    help='abort after this many non-finite losses')
+    ap.add_argument('--keep_last', type=int, default=5,
+                    help='periodic checkpoints to retain (0 = keep all). The '
+                         'final <name>.pth is never pruned.')
     args = ap.parse_args()
 
     cfg = STAGES[args.stage]
@@ -422,14 +431,24 @@ def main():
     scaler = torch.amp.GradScaler(device, enabled=args.mixed_precision)
 
     step = 0
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+    # Auto-resume by default, matching Parts 2 and 3. Without this a preempted
+    # pod that relaunches the same command silently restarts from step 0 via
+    # --restore_ckpt, and the log looks completely normal while hours are lost.
+    resume_path = args.resume or (None if args.no_auto_resume
+                                  else latest_step_checkpoint(args.checkpoint_dir, name))
+    if resume_path:
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt['model'])
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
         scaler.load_state_dict(ckpt['scaler'])
         step = ckpt['step']
-        print(f"  resumed {args.resume} at step {step}")
+        print(f"  resumed {resume_path} at step {step}"
+              f"{' (auto)' if not args.resume else ''}")
+        if step >= steps:
+            print(f"  already at/past --steps={steps}; nothing to do. Use "
+                  f"--no_auto_resume to start over, or raise --steps.")
+            return
     elif args.restore_ckpt:
         ckpt = torch.load(args.restore_ckpt, map_location=device, weights_only=False)
         # strict=True: within Part 1 the module tree never changes between
@@ -465,6 +484,7 @@ def main():
     freeze_vgg_eval(model)
     running, t0 = {}, time.time()
     micro = 0
+    nonfinite = 0
     done = False
 
     while not done:
@@ -479,6 +499,25 @@ def main():
                           iters=args.iters, flow_init=None)
             loss, metrics = sequence_flow_loss(preds, flow_gt, valid=valid,
                                                gamma=gamma)
+
+            # A non-finite loss poisons every weight on backward, and training
+            # then reports "success" for hours while every checkpoint written
+            # is NaN. Drop the batch instead; abort if it keeps happening,
+            # since that means the run is diverging rather than hitting one bad
+            # sample. Flow divergence is a live risk here -- see
+            # docs/upstream_flow_issue_report.md.
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                optimizer.zero_grad(set_to_none=True)
+                micro = 0
+                print(f"  WARNING: non-finite loss at step {step} "
+                      f"({nonfinite}/{args.max_nonfinite}); batch skipped")
+                if nonfinite >= args.max_nonfinite:
+                    raise SystemExit(
+                        f"aborting: {nonfinite} non-finite losses. The run is "
+                        f"diverging -- lower --lr or inspect the data rather "
+                        f"than continuing into NaN checkpoints.")
+                continue
 
             scaler.scale(loss / args.accum_steps).backward()
             micro += 1
@@ -508,7 +547,17 @@ def main():
                 running = {}
 
             if step % args.val_freq == 0 and args.validation:
-                results = run_validation()
+                # Never let a validation problem end a training run -- a bad
+                # dataset root or a torchvision hiccup at step 5000 would
+                # otherwise throw away everything up to that point.
+                try:
+                    results = run_validation()
+                except Exception as exc:            # noqa: BLE001
+                    print(f"  WARNING: validation failed ({type(exc).__name__}: "
+                          f"{exc}); continuing training")
+                    model.train()
+                    freeze_vgg_eval(model)
+                    results = {}
                 if results:
                     print("  val: " + " ".join(f"{k}={v:.4f}"
                                                for k, v in sorted(results.items())))
@@ -516,6 +565,7 @@ def main():
             if step % args.save_freq == 0 or step >= steps:
                 path = os.path.join(args.checkpoint_dir, f"{name}_{step}.pth")
                 save(path, model, optimizer, scheduler, scaler, step, args, cfg)
+                prune_checkpoints(args.checkpoint_dir, name, args.keep_last)
 
             if step >= steps:
                 done = True
@@ -561,6 +611,46 @@ def report_dead_parameters(model):
         print(f"    ... and {len(dead) - 12} more")
     print("  They will not move during this stage. If FPN levels are listed, see "
           "report_dead_parameters() in this file.")
+
+
+def latest_step_checkpoint(checkpoint_dir, name):
+    """Newest ``<name>_<step>.pth`` in the directory, or None.
+
+    Only the numbered periodic saves are considered -- the unnumbered final
+    ``<name>.pth`` carries no step to resume from.
+    """
+    best = None
+    for path in glob.glob(os.path.join(checkpoint_dir, f"{name}_*.pth")):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        suffix = stem[len(name) + 1:]
+        if suffix.isdigit():
+            step = int(suffix)
+            if best is None or step > best[0]:
+                best = (step, path)
+    return best[1] if best else None
+
+
+def prune_checkpoints(checkpoint_dir, name, keep_last):
+    """Delete all but the newest ``keep_last`` periodic checkpoints.
+
+    Part 1 writes one every --save_freq steps; at the spec's 120k steps and
+    save_freq 5000 that is 24 files of ~95 MB. Parts 2 and 3 are worse (one
+    per epoch). Unbounded growth is both a cost and a disk-full crash risk on
+    a paid volume, so the older ones are dropped once a newer save lands.
+    """
+    if keep_last <= 0:
+        return
+    entries = []
+    for path in glob.glob(os.path.join(checkpoint_dir, f"{name}_*.pth")):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        suffix = stem[len(name) + 1:]
+        if suffix.isdigit():
+            entries.append((int(suffix), path))
+    for _, path in sorted(entries, reverse=True)[keep_last:]:
+        try:
+            os.remove(path)
+        except OSError as exc:                      # noqa: PERF203
+            print(f"  WARNING: could not prune {path}: {exc}")
 
 
 def save(path, model, optimizer, scheduler, scaler, step, args, cfg):
