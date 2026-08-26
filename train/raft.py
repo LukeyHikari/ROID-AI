@@ -558,6 +558,11 @@ def main():
                         f"than continuing into NaN checkpoints.")
                 continue
 
+            # Consecutive, not cumulative -- see the comment in the guard
+            # above; isolated non-finite losses over 120k steps are not
+            # grounds to abort.
+            nonfinite = 0
+
             scaler.scale(loss / args.accum_steps).backward()
             micro += 1
             if micro < args.accum_steps:

@@ -430,6 +430,11 @@ def main():
         model.train()
         core.flownet.eval()          # frozen — keep it out of training mode
         total_loss, n_batches = 0.0, 0
+        # Counts micro-batches that actually contributed gradient. Must NOT be
+        # the enumerate index: a batch skipped by the non-finite guard adds
+        # nothing to the accumulation, so keying the optimizer step off `i`
+        # would step on a short group and leave the tail ungrouped.
+        micro = 0
         start = time.time()
         optimizer.zero_grad(set_to_none=True)
 
@@ -463,10 +468,17 @@ def main():
 
             # Scale so the accumulated gradient matches what one large batch
             # would have produced -- backward() sums, and the loss is a mean.
+            # Consecutive, not cumulative: a diverging run produces a run of
+            # them, whereas isolated ones scattered over Part 2's ~526k batches
+            # are not grounds to abort a multi-day job.
+            nonfinite = 0
+
             (loss / args.accum_steps).backward()
-            if (i + 1) % args.accum_steps == 0:
+            micro += 1
+            if micro == args.accum_steps:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+                micro = 0
 
             total_loss += loss.item()
             n_batches += 1
@@ -475,9 +487,10 @@ def main():
 
         # A final partial accumulation group would otherwise carry its
         # gradient into the next epoch; step it out here.
-        if n_batches % args.accum_steps:
+        if micro:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            micro = 0
 
         print()
         mins = (time.time() - start) / 60
