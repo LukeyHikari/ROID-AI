@@ -217,5 +217,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-datasets/*
+datasets/ATD-12K
+datasets/FlyingChairs
+datasets/QVI-960
 try.py
