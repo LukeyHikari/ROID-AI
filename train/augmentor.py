@@ -426,16 +426,17 @@ class TripletAugmentor:
             src_h, src_w = frames[0].shape[:2]
             dst_w, dst_h = self.resize
             if (src_w, src_h) != (dst_w, dst_h):
-                frames = [cv2.resize(f, (dst_w, dst_h),
-                                     interpolation=cv2.INTER_LINEAR)
-                          for f in frames]
-                # The SGM flow files are generated at the same resolution the
-                # spec rescales to, so this branch normally does not fire for
-                # flow. It is here so a resolution change cannot silently
-                # decouple the flow from the images.
+                frames = [cv2.resize(f, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
+                        for f in frames]
                 fx, fy = dst_w / float(src_w), dst_h / float(src_h)
-                flow_0to1 = self._resize_flow(flow_0to1, fx, fy)
-                flow_1to0 = self._resize_flow(flow_1to0, fx, fy)
+                # Precomputed SGM flow is already at the target resolution — only
+                # rescale it if its own shape doesn't already match (H, W), so an
+                # already-correct flow field isn't distorted using a scale factor
+                # derived from the frame's native size instead of the flow's own.
+                if flow_0to1 is not None and flow_0to1.shape[1:] != (dst_h, dst_w):
+                    flow_0to1 = self._resize_flow(flow_0to1, fx, fy)
+                if flow_1to0 is not None and flow_1to0.shape[1:] != (dst_h, dst_w):
+                    flow_1to0 = self._resize_flow(flow_1to0, fx, fy)
 
         # -- ROI map: computed on the resized frame, before the crop --------
         roi = roi_fn(frames[0], frames[2]) if roi_fn is not None else None
