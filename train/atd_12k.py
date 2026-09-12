@@ -216,15 +216,15 @@ class AniTripletWithSGMFlow(Dataset):
             triplet, t=FIXED_T, flow_0to1=f13, flow_1to0=f31,
             roi_fn=roi_map_from_pair if self.use_roi else None)
 
-        roi = (torch.from_numpy(roi) if roi is not None
-               else torch.zeros(1, *triplet[0].shape[:2], dtype=torch.float32))
+        roi = (torch.from_numpy(roi).clone() if roi is not None
+            else torch.zeros(1, *triplet[0].shape[:2], dtype=torch.float32))
 
         return {
             'I0': to_image_tensor(triplet[0], MEAN, STD),
             'IT': to_image_tensor(triplet[1], MEAN, STD),
             'I1': to_image_tensor(triplet[2], MEAN, STD),
-            'F12i': torch.from_numpy(f13),
-            'F21i': torch.from_numpy(f31),
+            'F12i': torch.from_numpy(f13).clone(),
+            'F21i': torch.from_numpy(f31).clone(),
             'roi': roi,
         }
 
