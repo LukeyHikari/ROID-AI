@@ -224,5 +224,5 @@ docs/*
 tests/*
 try.py
 web/debug_flows/*
-checkpoints/ATDK12K/*
+checkpoints/ATD12K/*
 checkpoints/QVI960/*
