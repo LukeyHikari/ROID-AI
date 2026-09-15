@@ -1,10 +1,10 @@
 import numpy as np
 import cv2
 import torch
-import softsplat
-from alternative_warp import ForwardWarp
-from super_pixel_pooling import superpixel_count
-from color_segmentation_util.trapped_ball import show_fill_map
+from . import softsplat
+from .alternative_warp import ForwardWarp
+from .super_pixel_pooling import superpixel_count
+from .color_segmentation_util.trapped_ball import show_fill_map
 
 def get_bounding_rect(points):
     """Get a bounding rect of points.

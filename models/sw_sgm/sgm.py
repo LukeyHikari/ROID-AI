@@ -10,12 +10,12 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
-from shared_vgg import createSharedVGG19
-from fpn_connector import FPN
-import super_pixel_pooling as spp
-import color_segmentation as cs
-import color_matching as cm
-import coarse_flow as cf
+from .shared_vgg import createSharedVGG19
+from .fpn_connector import FPN
+from . import super_pixel_pooling as spp
+from . import color_segmentation as cs
+from . import color_matching as cm
+from . import coarse_flow as cf
 
 import sys
 import time

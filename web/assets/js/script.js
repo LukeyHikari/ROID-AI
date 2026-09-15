@@ -54,7 +54,19 @@ function handleDrop(e, idx) {
 }
 
 // ── INTERPOLATE ──
-function triggerInterpolate() {
+const INTERPOLATE_ENDPOINT = 'http://localhost:5000/interpolate';
+
+async function triggerInterpolate() {
+  const preview0 = document.getElementById('preview0');
+  const preview1 = document.getElementById('preview1');
+
+  // Guard: both frames must be loaded
+  if (!preview0.src || preview0.src === window.location.href ||
+      !preview1.src || preview1.src === window.location.href) {
+    alert('Please upload both Frame 0 and Frame 1 before interpolating.');
+    return;
+  }
+
   const wrap = document.getElementById('progressWrap');
   const bar = document.getElementById('loadingBar');
   const pct = document.getElementById('progressPct');
@@ -63,7 +75,9 @@ function triggerInterpolate() {
   const preview = document.getElementById('outputPreview');
   const tag = document.getElementById('outputTag');
   const dlWrap = document.getElementById('downloadWrap');
+  const dlBtn = dlWrap.querySelector('button');
 
+  // Reset UI
   wrap.classList.remove('hidden');
   dlWrap.classList.add('hidden');
   bar.style.width = '0';
@@ -71,27 +85,64 @@ function triggerInterpolate() {
   placeholder.classList.remove('hidden');
   placeholder.style.display = 'flex';
   preview.style.display = 'none';
-  tag.classList.add('hidden');
+  if (tag) tag.classList.add('hidden');
   zone.classList.remove('has-result');
 
-  setTimeout(() => { bar.style.width = '40%'; pct.textContent = '40%'; }, 100);
-  setTimeout(() => { bar.style.width = '75%'; pct.textContent = '75%'; }, 900);
-  setTimeout(() => { bar.style.width = '100%'; pct.textContent = '100%'; }, 1800);
+  // Cosmetic progress steps while the real request is in flight
+  const step1 = setTimeout(() => { bar.style.width = '40%'; pct.textContent = '40%'; }, 100);
+  const step2 = setTimeout(() => { bar.style.width = '75%'; pct.textContent = '75%'; }, 900);
 
-  setTimeout(() => {
-    wrap.classList.add('hidden');
-    const src0 = document.getElementById('preview0') ? document.getElementById('preview0').src : '';
-    if (src0 && src0 !== window.location.href) {
-      preview.src = src0;
+  try {
+    const response = await fetch(INTERPOLATE_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        frame0: preview0.src,
+        frame1: preview1.src,
+        t: 0.5
+      })
+    });
+
+    const result = await response.json();
+    if (!result.success) throw new Error(result.error || 'Interpolation failed');
+
+    clearTimeout(step1);
+    clearTimeout(step2);
+    bar.style.width = '100%';
+    pct.textContent = '100%';
+
+    setTimeout(() => {
+      wrap.classList.add('hidden');
+
+      preview.src = result.result;
       preview.style.display = 'block';
       placeholder.classList.add('hidden');
-    } else {
-      placeholder.innerHTML = '<svg class="w-8 h-8 stroke-purple-400" viewBox="0 0 24 24" fill="none" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg><span class="text-purple-600 font-semibold">Frame Ready</span>';
-    }
-    if (tag) tag.classList.remove('hidden');
-    zone.classList.add('has-result');
-    dlWrap.classList.remove('hidden');
-  }, 2300);
+      if (tag) tag.classList.remove('hidden');
+      zone.classList.add('has-result');
+
+      // Wire download button — result is a PNG data-URI regardless of what the label says
+      dlBtn.onclick = () => {
+        const a = document.createElement('a');
+        a.href = result.result;
+        a.download = 'douga.png';
+        a.click();
+      };
+      dlWrap.classList.remove('hidden');
+
+    }, 300);
+
+  } catch (err) {
+    clearTimeout(step1);
+    clearTimeout(step2);
+    wrap.classList.add('hidden');
+    placeholder.classList.remove('hidden');
+    placeholder.style.display = 'flex';
+    placeholder.innerHTML = `
+      <svg class="w-8 h-8 stroke-danger-text" viewBox="0 0 24 24" fill="none" stroke-width="1.5">
+        <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+      </svg>
+      <span class="text-danger-text font-semibold">Error: ${err.message}</span>`;
+  }
 }
 
 // ── FAQ ──
@@ -254,7 +305,7 @@ function switchGalleryTab(setNum) {
   const panels = document.querySelectorAll('.gallery-panel');
   const numEl = document.getElementById('currentSetNum');
   if (numEl) numEl.textContent = setNum;
-  
+
   tabs.forEach((tab, i) => {
     if (i + 1 === setNum) {
       tab.classList.add('bg-purple-600', 'text-white');

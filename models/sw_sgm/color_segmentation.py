@@ -5,8 +5,8 @@ import numpy as np
 import cv2
 from skimage import filters
 
-from color_segmentation_util.thinning import thinning
-from color_segmentation_util.trapped_ball import trapped_ball_fill_multi, flood_fill_multi, mark_fill, build_fill_map, merge_fill, \
+from .color_segmentation_util.thinning import thinning
+from .color_segmentation_util.trapped_ball import trapped_ball_fill_multi, flood_fill_multi, mark_fill, build_fill_map, merge_fill, \
     show_fill_map, my_merge_fill
 
 

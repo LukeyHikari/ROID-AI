@@ -223,3 +223,6 @@ datasets/QVI-960
 docs/*
 tests/*
 try.py
+web/debug_flows/*
+checkpoints/ATDK12K/*
+checkpoints/QVI960/*
