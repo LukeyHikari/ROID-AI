@@ -1,8 +1,8 @@
 """
 atd_12k.py — PART 3 of docs/training_pipeline.md: ATD-12K fine-tuning.
 
-The final phase. Everything is unfrozen, the precomputed SGM flow finally enters,
-and ``t`` is pinned at 0.5.
+The final phase. The synthesis path trains with the flownet still frozen, the
+precomputed SGM flow finally enters, and ``t`` is pinned at 0.5.
 
     load part-2 checkpoint (strict=True)
     for 50 epochs:  output = model(I0, I1, F12i, F21i, 0.5);  L1(output[0], I_t)
@@ -15,8 +15,14 @@ point off zero, which is where it sat in Parts 1 and 2 — so the RFR is being
 fine-tuned on a genuinely different input distribution here, not merely at a
 lower learning rate.
 
-**Everything trains.** ``params = model.parameters()``, no freeze logic. The
-flownet unfreezes here, which is why the learning rate drops to 1e-6.
+**The flownet stays frozen, and gradients are clipped.** The spec unfreezes the
+flownet here. The first full run did that and diverged: train loss rose from
+0.0188 to 0.136 over 27 epochs and ATD-12K test PSNR fell from 31.7 to 15.8 dB.
+Adam state at epoch 26 showed flownet gradients (through softsplat and the
+12-step recurrent refinement) 100-1000x larger than the synthesis path's and
+sign-random, with no clipping to bound them. So the flownet is frozen exactly
+as in Part 2, and the total gradient norm is clipped to ``GRAD_CLIP`` before
+every optimizer step.
 
 **``t`` is fixed at 0.5.** ATD-12K triplets have a true middle frame, so unlike
 Part 2 there is nothing to vary.
@@ -78,6 +84,7 @@ STD = [1.0, 1.0, 1.0]
 EPOCHS = 50                    # not 100
 BATCH_SIZE = 16                # not 3
 INIT_LR = 1e-6                 # constant, no scheduler
+GRAD_CLIP = 1.0                # max total grad norm per step, as in RAFT
 TRAIN_SIZE = (960, 540)        # (W, H)
 TRAIN_CROP = (384, 384)        # (H, W) — not 380, for divisibility by 8
 FIXED_T = 0.5
@@ -258,22 +265,15 @@ def build_model(args, device):
         print("  WARNING: --part2_ckpt not given; fine-tuning from random "
               "weights at lr=1e-6 will not converge.")
 
-    # All modules unfrozen — no freeze logic this phase, per the spec.
-    params = list(model.parameters())
-    trainable = sum(p.numel() for p in params if p.requires_grad)
-    total = sum(p.numel() for p in params)
-    print(f"  trainable parameters: {trainable:,} of {total:,}")
-
-    # One exception to "all modules unfrozen", and it is not this script's doing:
-    # SharedVgg19 sets requires_grad=False on its own parameters in its
-    # constructor, so the VGG-19 backbone nested inside flownet stays frozen here
-    # too. That is almost certainly what you want — fine-tuning an
-    # ImageNet-pretrained backbone at lr=1e-6 on 10k anime triplets buys little
-    # and risks a lot — but the counts above will not match "every parameter in
-    # the model", so it is stated rather than left to be discovered.
-    if trainable < total:
-        print(f"  ({total - trainable:,} parameters remain frozen — the VGG-19 "
-              f"backbone freezes itself in SharedVgg19.__init__)")
+    # Frozen, as in Part 2 -- see the module docstring for why. Iterate the
+    # parameters: setting requires_grad on the module object does nothing.
+    for p in model.flownet.parameters():
+        p.requires_grad = False
+    model.flownet.eval()
+    params = [p for p in model.parameters() if p.requires_grad]
+    total = sum(p.numel() for p in model.parameters())
+    print(f"  trainable parameters: {sum(p.numel() for p in params):,} of "
+          f"{total:,} (flownet frozen)")
     return model, params
 
 
@@ -392,6 +392,7 @@ def main():
 
     for epoch in range(start_epoch, args.epochs):
         model.train()
+        core.flownet.eval()          # frozen, keep it out of training mode
         total_loss, n_batches = 0.0, 0
         # Counts micro-batches that actually contributed gradient. Must NOT be
         # the enumerate index: a batch skipped by the non-finite guard adds
@@ -439,6 +440,7 @@ def main():
             (loss / args.accum_steps).backward()
             micro += 1
             if micro == args.accum_steps:
+                torch.nn.utils.clip_grad_norm_(params, GRAD_CLIP)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 micro = 0
@@ -451,6 +453,7 @@ def main():
         # A final partial accumulation group would otherwise carry its
         # gradient into the next epoch; step it out here.
         if micro:
+            torch.nn.utils.clip_grad_norm_(params, GRAD_CLIP)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             micro = 0

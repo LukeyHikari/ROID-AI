@@ -239,7 +239,14 @@ Output: full `AnimeInterp` checkpoint (all 4 submodules) -> input to Part 3, loa
 
 ## PART 3 -- ATD-12K fine-tuning `[LOCKED]`
 
-All modules unfrozen: `params = model.parameters()`, no freeze logic.
+~~All modules unfrozen: `params = model.parameters()`, no freeze logic.~~
+
+`[REFINED]` The flownet stays **frozen** (as in Part 2) and the total gradient norm is
+clipped to 1.0 before every optimizer step. The first full run followed the original line
+above and diverged: train loss rose from 0.0188 (epoch 0) to 0.136 (epoch 26), and ATD-12K
+test PSNR fell from 31.7 dB (Part 2 weights) to 15.8 dB. Adam state at epoch 26 showed
+flownet gradients 100-1000x the synthesis path's and sign-random, with nothing bounding
+them. See `train/atd_12k.py`'s docstring.
 
 SGM: precomputed flow files (`sgm_flow13.npy`, `sgm_flow31.npy`, shape `(2, 540, 960)`, float64)
 now used. Passed as `flow_init` into RFR's forward call -- this changes RFR's refinement starting
@@ -262,6 +269,7 @@ transform, not just repositioning of pixels).
 | Crop | 384x384 | **the one real deviation**: paper says 380x380, raised to 384 for divisibility by 8 |
 | Normalization | mean=[0.429, 0.431, 0.397], std=[1,1,1] | carried from Part 2, NOT reset to identity |
 | Optimizer | Adam, no weight decay | |
+| Grad clipping | total norm 1.0 | `[REFINED]`, added after the first run diverged |
 | Loss | single L1 on final output | `F.l1_loss(output[0], IT)` |
 | Augmentation | flip + triplet order reversal | applied to images AND sgm flow consistently |
 
