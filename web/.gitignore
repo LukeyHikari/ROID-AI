@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Tailwind build output (dist/output.css tracked for GitHub Pages)
+dist/*
+!dist/output.css
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+*.swp
+*.swo
+
+# Logs
+npm-debug.log*

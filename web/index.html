@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ROID-AI — Automated Anime In-Betweening</title>
+  <link rel="stylesheet" href="dist/output.css" />
+</head>
+
+<body>
+
+  <!-- NAVBAR -->
+  <nav class="sticky top-0 z-50 bg-lavender-bg/90 backdrop-blur-xl border-b border-border py-4">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8 flex items-center justify-between">
+      <a class="font-bold text-2xl text-purple-600 tracking-tight no-underline" href="#">ROID<span
+          class="text-purple-400">-AI</span></a>
+
+      <!-- Mobile hamburger -->
+      <button id="navToggle" class="lg:hidden border border-border rounded-lg p-2 cursor-pointer bg-transparent"
+        type="button" aria-label="Toggle menu">
+        <svg class="w-6 h-6 stroke-text-secondary" viewBox="0 0 24 24" fill="none" stroke-width="2">
+          <line x1="3" y1="6" x2="21" y2="6" />
+          <line x1="3" y1="12" x2="21" y2="12" />
+          <line x1="3" y1="18" x2="21" y2="18" />
+        </svg>
+      </button>
+
+      <!-- Desktop nav -->
+      <div class="hidden lg:flex items-center gap-2">
+        <a class="text-base font-semibold text-text-secondary px-4 py-2 rounded-xl no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+          href="#how-it-works">How it works</a>
+        <a class="text-base font-semibold text-text-secondary px-4 py-2 rounded-xl no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+          href="#gallery">Gallery</a>
+        <a class="text-base font-semibold text-text-secondary px-4 py-2 rounded-xl no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+          href="#scope">Scope</a>
+        <a class="text-base font-semibold text-text-secondary px-4 py-2 rounded-xl no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+          href="#faq">FAQ</a>
+        <a href="evaluation.html"
+          class="ml-3 bg-purple-600 text-white text-base font-semibold px-5 py-2 rounded-xl no-underline transition-colors duration-150 hover:bg-purple-800">Performance
+          Metrics</a>
+      </div>
+    </div>
+
+    <!-- Mobile menu -->
+    <div id="mobileMenu" class="hidden lg:hidden max-w-7xl mx-auto px-6 pt-4 pb-2 flex flex-col gap-1.5">
+      <a class="text-base font-semibold text-text-secondary px-4 py-2.5 rounded-lg no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+        href="#how-it-works">How it works</a>
+      <a class="text-base font-semibold text-text-secondary px-4 py-2.5 rounded-lg no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+        href="#gallery">Gallery</a>
+      <a class="text-base font-semibold text-text-secondary px-4 py-2.5 rounded-lg no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+        href="#scope">Scope</a>
+      <a class="text-base font-semibold text-text-secondary px-4 py-2.5 rounded-lg no-underline transition-colors duration-150 hover:text-purple-600 hover:bg-purple-50"
+        href="#faq">FAQ</a>
+      <a href="evaluation.html"
+        class="mt-2 bg-purple-600 text-white text-base font-semibold text-center px-5 py-3 rounded-xl no-underline transition-colors duration-150 hover:bg-purple-800">Performance
+        Metrics</a>
+    </div>
+  </nav>
+
+  <!-- HERO -->
+  <section class="py-20 lg:py-28 text-center relative bg-dot-grid bg-lavender-bg border-b border-border scroll-mt-20" id="tool">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
+      <div class="fade-up fade-up-1">
+        <span class="text-xs sm:text-sm font-bold tracking-widest uppercase text-purple-600 mb-3 inline-block">ROI-Guided Deformable Convolutions</span>
+      </div>
+      <h1 class="font-display font-bold text-5xl sm:text-6xl lg:text-7xl xl:text-7xl tracking-tight leading-[1.08] text-text-primary mb-4 fade-up fade-up-2">
+        Automated Anime<br><span class="text-purple-600">In-Betweening</span>
+      </h1>
+      <p class="text-lg sm:text-xl lg:text-2xl text-text-secondary max-w-3xl mx-auto mb-9 leading-relaxed fade-up fade-up-3">
+        Upload two genga keyframes and generate a smooth douga in seconds. Production-ready at <span class="spec-mono font-medium">1920×1080</span>.
+      </p>
+
+      <!-- TOOL CARD -->
+      <div class="card-base rounded-3xl p-7 lg:p-9 max-w-6xl xl:max-w-7xl mx-auto fade-up fade-up-3">
+        <!-- 3-col: Frame 0 | Output | Frame 1 -->
+        <div class="frames-row-grid grid grid-cols-1 md:grid-cols-[1fr_48px_1fr_48px_1fr] gap-4 md:gap-0 items-stretch">
+
+          <!-- Frame 0 -->
+          <div class="flex flex-col">
+            <div class="upload-zone" id="dropzone0" ondragover="handleDragOver(event,this)"
+              ondragleave="handleDragLeave(this)" ondrop="handleDrop(event,0)" onclick="triggerUpload(0)">
+              <div class="w-14 h-14 bg-purple-50 border border-purple-100 rounded-2xl flex items-center justify-center mx-auto mb-3">
+                <svg class="w-7 h-7 stroke-purple-500" viewBox="0 0 24 24" fill="none" stroke-width="1.8">
+                  <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+              </div>
+              <p class="text-lg font-bold text-purple-950 mb-0.5">Click or drop</p>
+              <p class="text-sm text-text-muted font-medium"><span class="spec-mono">JPG</span> · <span class="spec-mono">1920×1080</span></p>
+              <img class="upload-preview" id="preview0" alt="Frame 0" />
+            </div>
+            <div class="text-xs sm:text-sm font-bold tracking-wider uppercase text-center pt-3 text-text-muted">Genga A · Frame 0</div>
+          </div>
+
+          <!-- Arrow -->
+          <div class="frame-arrow-cell flex items-center justify-center w-12 shrink-0 mx-auto">
+            <svg class="w-6 h-6 stroke-purple-300" viewBox="0 0 24 24" fill="none" stroke-width="2">
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+          </div>
+
+          <!-- Output (middle) -->
+          <div class="flex flex-col">
+            <div class="output-zone" id="outputZone">
+              <div class="flex flex-col items-center gap-3 text-text-muted text-base text-center" id="outputPlaceholder">
+                <svg class="w-10 h-10 stroke-purple-300" viewBox="0 0 24 24" fill="none" stroke-width="1.5">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <polyline points="21 15 16 10 5 21" />
+                </svg>
+                <span class="font-medium">In-between frame<br>appears here</span>
+              </div>
+              <img class="output-preview" id="outputPreview" alt="Generated frame" />
+            </div>
+            <div class="text-xs sm:text-sm font-bold tracking-wider uppercase text-center pt-3 text-purple-600">Douga · Output</div>
+          </div>
+
+          <!-- Arrow -->
+          <div class="frame-arrow-cell flex items-center justify-center w-12 shrink-0 mx-auto">
+            <svg class="w-6 h-6 stroke-purple-300" viewBox="0 0 24 24" fill="none" stroke-width="2">
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+          </div>
+
+          <!-- Frame 1 -->
+          <div class="flex flex-col">
+            <div class="upload-zone" id="dropzone1" ondragover="handleDragOver(event,this)"
+              ondragleave="handleDragLeave(this)" ondrop="handleDrop(event,1)" onclick="triggerUpload(1)">
+              <div class="w-14 h-14 bg-purple-50 border border-purple-100 rounded-2xl flex items-center justify-center mx-auto mb-3">
+                <svg class="w-7 h-7 stroke-purple-500" viewBox="0 0 24 24" fill="none" stroke-width="1.8">
+                  <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+              </div>
+              <p class="text-lg font-bold text-purple-950 mb-0.5">Click or drop</p>
+              <p class="text-sm text-text-muted font-medium"><span class="spec-mono">JPG</span> · <span class="spec-mono">1920×1080</span></p>
+              <img class="upload-preview" id="preview1" alt="Frame 1" />
+            </div>
+            <div class="text-xs sm:text-sm font-bold tracking-wider uppercase text-center pt-3 text-text-muted">Genga B · Frame 1</div>
+          </div>
+
+        </div><!-- /frames-row -->
+
+        <input type="file" id="fileInput0" accept=".jpg,.jpeg" class="hidden" onchange="handleFile(event,0)" />
+        <input type="file" id="fileInput1" accept=".jpg,.jpeg" class="hidden" onchange="handleFile(event,1)" />
+
+        <!-- Interpolate button -->
+        <div class="text-center">
+          <button class="btn-primary text-lg mt-6 px-10 py-4 font-bold" onclick="triggerInterpolate()">
+            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2">
+              <polygon points="5 3 19 12 5 21 5 3" />
+            </svg>
+            Interpolate Frame
+          </button>
+        </div>
+
+        <!-- Progress bar -->
+        <div id="progressWrap" class="hidden mt-6 max-w-lg mx-auto">
+          <div class="flex justify-between mb-2">
+            <span class="text-sm text-text-secondary">Processing frames…</span>
+            <span id="progressPct" class="text-sm text-purple-600 font-semibold spec-mono">0%</span>
+          </div>
+          <div class="bg-purple-50 rounded-md overflow-hidden h-1.5">
+            <div class="loading-bar" id="loadingBar"></div>
+          </div>
+        </div>
+
+        <!-- Download button (hidden until result) -->
+        <div id="downloadWrap" class="hidden text-center mt-6">
+          <p class="text-sm font-semibold text-purple-700 mb-3 spec-mono">✓ Interpolated frame ready</p>
+          <button class="btn-primary text-base px-8 py-3.5">
+            ↓ Download Douga (<span class="spec-mono">JPG</span>)
+          </button>
+        </div>
+
+      </div><!-- /tool-card -->
+    </div>
+  </section>
+
+  <!-- HOW IT WORKS (WHITE BG) -->
+  <section class="py-20 lg:py-28 bg-white border-b border-border scroll-mt-20" id="how-it-works">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
+      <div class="section-heading mb-12 lg:mb-16">
+        <h2>How ROID-AI Works</h2>
+        <p>From two keyframes to a production-ready in-between in four steps</p>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+
+        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+          <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
+            1
+          </div>
+          <p class="text-xl font-bold text-text-primary mb-2.5">Upload Gengas</p>
+          <p class="text-base text-text-secondary leading-relaxed">Provide two fully composited <span class="spec-mono">JPG</span> keyframes at <span class="spec-mono">1920×1080</span> from your animation timeline.</p>
+        </div>
+
+        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+          <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
+            2
+          </div>
+          <p class="text-xl font-bold text-text-primary mb-2.5">Flow Estimation</p>
+          <p class="text-base text-text-secondary leading-relaxed">The model segments color regions and recurrently refines bidirectional optical flow between frames.</p>
+        </div>
+
+        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+          <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
+            3
+          </div>
+          <p class="text-xl font-bold text-text-primary mb-2.5">ROI Detection</p>
+          <p class="text-base text-text-secondary leading-relaxed">Color filters and motion magnitude maps identify high-priority regions of the frame for synthesis.</p>
+        </div>
+
+        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+          <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
+            4
+          </div>
+          <p class="text-xl font-bold text-text-primary mb-2.5">Download Douga</p>
+          <p class="text-base text-text-secondary leading-relaxed">DCMv2 synthesizes the in-between frame. Download it as a <span class="spec-mono">JPG</span> ready for production.</p>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+  <!-- GALLERY (LAVENDER DOT-GRID BG) -->
+  <section class="py-20 lg:py-28 bg-lavender-bg bg-dot-grid border-b border-border scroll-mt-20" id="gallery">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
+      <div class="section-heading mb-12 lg:mb-16">
+        <h2>Example Outputs</h2>
+        <p>Inspect keyframe pairs and their model-synthesized douga in-between frames</p>
+      </div>
+
+      <div class="flex flex-col gap-8 max-w-6xl mx-auto" id="galleryGrid">
+
+        <!-- Example card 1 -->
+        <div class="gallery-card bg-card-bg">
+          <div class="gallery-row">
+            <div class="gallery-cell">
+              <img src="assets/images/ex1-frame1.png" alt="Example 1 — Genga A" />
+            </div>
+            <div class="flex items-center justify-center text-purple-300 text-xl lg:text-2xl font-bold px-2">›</div>
+            <div class="gallery-cell douga">
+              <img src="assets/images/ex1-frame2.png" alt="Example 1 — Douga" />
+            </div>
+            <div class="flex items-center justify-center text-purple-300 text-xl lg:text-2xl font-bold px-2">›</div>
+            <div class="gallery-cell">
+              <img src="assets/images/ex1-frame3.png" alt="Example 1 — Genga B" />
+            </div>
+          </div>
+          <div class="flex items-center justify-between pt-3 border-t border-border/40">
+            <span class="text-base sm:text-lg font-bold text-text-primary">Example Set 1 · Lion King Scene A</span>
+            <span class="text-sm font-semibold text-purple-600 spec-mono">Genga A › Douga › Genga B</span>
+          </div>
+        </div>
+
+        <!-- Example card 2 -->
+        <div class="gallery-card bg-card-bg">
+          <div class="gallery-row">
+            <div class="gallery-cell">
+              <img src="assets/images/ex2-frame1.png" alt="Example 2 — Genga A" />
+            </div>
+            <div class="flex items-center justify-center text-purple-300 text-xl lg:text-2xl font-bold px-2">›</div>
+            <div class="gallery-cell douga">
+              <img src="assets/images/ex2-frame2.png" alt="Example 2 — Douga" />
+            </div>
+            <div class="flex items-center justify-center text-purple-300 text-xl lg:text-2xl font-bold px-2">›</div>
+            <div class="gallery-cell">
+              <img src="assets/images/ex2-frame3.png" alt="Example 2 — Genga B" />
+            </div>
+          </div>
+          <div class="flex items-center justify-between pt-3 border-t border-border/40">
+            <span class="text-base sm:text-lg font-bold text-text-primary">Example Set 2 · Lion King Scene B</span>
+            <span class="text-sm font-semibold text-purple-600 spec-mono">Genga A › Douga › Genga B</span>
+          </div>
+        </div>
+
+        <!-- Example card 3 -->
+        <div class="gallery-card bg-card-bg">
+          <div class="gallery-row">
+            <div class="gallery-cell">
+              <img src="assets/images/ex3-frame1.png" alt="Example 3 — Genga A" />
+            </div>
+            <div class="flex items-center justify-center text-purple-300 text-xl lg:text-2xl font-bold px-2">›</div>
+            <div class="gallery-cell douga">
+              <img src="assets/images/ex3-frame2.png" alt="Example 3 — Douga" />
+            </div>
+            <div class="flex items-center justify-center text-purple-300 text-xl lg:text-2xl font-bold px-2">›</div>
+            <div class="gallery-cell">
+              <img src="assets/images/ex3-frame3.png" alt="Example 3 — Genga B" />
+            </div>
+          </div>
+          <div class="flex items-center justify-between pt-3 border-t border-border/40">
+            <span class="text-base sm:text-lg font-bold text-text-primary">Example Set 3 · Lion King Scene C</span>
+            <span class="text-sm font-semibold text-purple-600 spec-mono">Genga A › Douga › Genga B</span>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+  <!-- SCOPE (WHITE BG) -->
+  <section class="py-20 lg:py-28 bg-white border-b border-border scroll-mt-20" id="scope">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
+      <div class="section-heading mb-12 lg:mb-16">
+        <h2>Scope &amp; Limitations</h2>
+        <p>Know what the model supports before you begin</p>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-8 max-w-6xl mx-auto">
+
+        <!-- Supported -->
+        <div class="rounded-3xl p-9 lg:p-12 h-full bg-success-bg border border-success-border">
+          <div class="text-2xl font-bold mb-6 flex items-center gap-2.5 text-success-text">
+            <span class="status-dot bg-success-dot"></span>Supported
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-success-dot mt-0.5 shrink-0 font-bold">✓</span>
+            <span>Fully composited genga (clean line art + color)</span>
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-success-dot mt-0.5 shrink-0 font-bold">✓</span>
+            <span><span class="spec-mono font-medium">JPG</span> file format</span>
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-success-dot mt-0.5 shrink-0 font-bold">✓</span>
+            <span><span class="spec-mono font-medium">1920×1080</span> resolution only</span>
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-success-dot mt-0.5 shrink-0 font-bold">✓</span>
+            <span>Single continuous motion sequences</span>
+          </div>
+          <div class="flex items-start gap-3 text-base sm:text-lg leading-relaxed">
+            <span class="text-success-dot mt-0.5 shrink-0 font-bold">✓</span>
+            <span>Generation of one in-between frame</span>
+          </div>
+        </div>
+
+        <!-- Not Supported -->
+        <div class="rounded-3xl p-9 lg:p-12 h-full bg-danger-bg border border-danger-border">
+          <div class="text-2xl font-bold mb-6 flex items-center gap-2.5 text-danger-text">
+            <span class="status-dot bg-danger-dot"></span>Not Supported
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-danger-dot mt-0.5 shrink-0 font-bold">✕</span>
+            <span>Rough sketches or uncolored line art</span>
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-danger-dot mt-0.5 shrink-0 font-bold">✕</span>
+            <span>Non-<span class="spec-mono font-medium">JPG</span> file formats (<span class="spec-mono">PNG</span>, <span class="spec-mono">TIFF</span>, etc.)</span>
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-danger-dot mt-0.5 shrink-0 font-bold">✕</span>
+            <span>Resolutions other than <span class="spec-mono font-medium">1920×1080</span></span>
+          </div>
+          <div class="flex items-start gap-3 mb-4 text-base sm:text-lg leading-relaxed">
+            <span class="text-danger-dot mt-0.5 shrink-0 font-bold">✕</span>
+            <span>Scene cuts between unrelated shots</span>
+          </div>
+          <div class="flex items-start gap-3 text-base sm:text-lg leading-relaxed">
+            <span class="text-danger-dot mt-0.5 shrink-0 font-bold">✕</span>
+            <span>Multi-frame generation in one pass</span>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+  <!-- FAQ (LAVENDER DOT-GRID BG) -->
+  <section class="py-20 lg:py-28 bg-lavender-bg bg-dot-grid border-b border-border scroll-mt-20" id="faq">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
+      <div class="section-heading mb-12 lg:mb-16">
+        <h2>Frequently Asked Questions</h2>
+        <p>Everything you need to know before using ROID-AI in your production pipeline</p>
+      </div>
+      <div class="max-w-4xl mx-auto w-full">
+
+        <div class="faq-item" onclick="toggleFaq(this)">
+          <button class="faq-question">What file format and resolution do my keyframes need to be?<svg
+              class="faq-chevron" viewBox="0 0 24 24">
+              <polyline points="6 9 12 15 18 9" />
+            </svg></button>
+          <div class="faq-answer">ROID-AI currently only accepts <span class="spec-mono">JPG</span> files at exactly
+            <span class="spec-mono">1920×1080</span> pixels. Both Frame 0 and Frame 1 must be fully composited genga —
+            meaning clean, colored anime cels, not rough pencil sketches. Mismatched resolutions or <span
+              class="spec-mono">PNG</span>/<span class="spec-mono">TIFF</span> formats will cause an error.</div>
+        </div>
+
+        <div class="faq-item" onclick="toggleFaq(this)">
+          <button class="faq-question">How long does it take to generate one in-between frame?<svg class="faq-chevron"
+              viewBox="0 0 24 24">
+              <polyline points="6 9 12 15 18 9" />
+            </svg></button>
+          <div class="faq-answer">Processing time is typically under <span class="spec-mono">15</span> seconds per pair
+            of keyframes, depending on server load. The DCMv2 model performs bidirectional optical flow estimation
+            followed by ROI-guided synthesis — both stages are GPU-accelerated.</div>
+        </div>
+
+        <div class="faq-item" onclick="toggleFaq(this)">
+          <button class="faq-question">Can I generate more than one in-between frame at a time?<svg class="faq-chevron"
+              viewBox="0 0 24 24">
+              <polyline points="6 9 12 15 18 9" />
+            </svg></button>
+          <div class="faq-answer">Not yet. The current version of ROID-AI generates exactly one in-between frame per
+            request. Multi-frame batch generation (×2, ×4) is planned for a future release. For now, you can chain
+            multiple requests sequentially.</div>
+        </div>
+
+        <div class="faq-item" onclick="toggleFaq(this)">
+          <button class="faq-question">Will ROID-AI work on scenes with fast motion or large displacement?<svg
+              class="faq-chevron" viewBox="0 0 24 24">
+              <polyline points="6 9 12 15 18 9" />
+            </svg></button>
+          <div class="faq-answer">ROID-AI handles moderate-to-fast motion well due to its ROI detection stage, which
+            emphasizes high-motion regions. However, extremely large displacements may produce artifacts. Scene cuts or
+            unrelated shots should never be used as input pairs.</div>
+        </div>
+
+        <div class="faq-item" onclick="toggleFaq(this)">
+          <button class="faq-question">Is the generated frame ready for production use?<svg class="faq-chevron"
+              viewBox="0 0 24 24">
+              <polyline points="6 9 12 15 18 9" />
+            </svg></button>
+          <div class="faq-answer">The output is a <span class="spec-mono">1920×1080</span> <span
+              class="spec-mono">JPG</span> at studio-standard quality, intended as a starting point for your production
+            pipeline. We recommend reviewing the output before final render, particularly for complex multi-character
+            scenes.</div>
+        </div>
+
+        <div class="faq-item" onclick="toggleFaq(this)">
+          <button class="faq-question">Is my uploaded artwork stored or used for training?<svg class="faq-chevron"
+              viewBox="0 0 24 24">
+              <polyline points="6 9 12 15 18 9" />
+            </svg></button>
+          <div class="faq-answer">No. Uploaded frames are processed in memory and deleted immediately after the result
+            is returned. We do not store, log, or use your artwork to train future models. All processing is end-to-end
+            encrypted.</div>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+  <!-- FOOTER -->
+  <footer class="bg-purple-900 pt-16 pb-12">
+    <div class="max-w-7xl mx-auto px-6 lg:px-8">
+      <div class="grid grid-cols-2 md:grid-cols-[2fr_1fr_1fr_1fr] gap-10">
+        <div class="col-span-2 md:col-span-1">
+          <div class="font-bold text-2xl text-white mb-2">ROID-AI</div>
+          <div class="text-base text-white/50 leading-relaxed max-w-sm">ROI-Guided Deformable Convolutions for Automated
+            Anime In-Betweening</div>
+        </div>
+        <div>
+          <div class="text-sm font-bold tracking-widest uppercase text-white/40 mb-4">Tool</div>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#tool">Try it free</a>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#gallery">Gallery</a>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#how-it-works">How it works</a>
+        </div>
+        <div>
+          <div class="text-sm font-bold tracking-widest uppercase text-white/40 mb-4">Support</div>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#scope">Scope &amp; Limits</a>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#faq">FAQ</a>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#">Contact</a>
+        </div>
+        <div>
+          <div class="text-sm font-bold tracking-widest uppercase text-white/40 mb-4">Legal</div>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#">Privacy Policy</a>
+          <a class="block text-base text-white/70 no-underline mb-2.5 transition-colors duration-150 hover:text-white"
+            href="#">Terms of Use</a>
+        </div>
+      </div>
+      <hr class="border-white/10 my-10" />
+      <p class="text-sm text-white/40">© 2025 ROID-AI. All rights reserved. Built for anime production studios.</p>
+    </div>
+  </footer>
+
+  <script src="assets/js/script.js"></script>
+</body>
+
+</html>

@@ -220,4 +220,6 @@ __marimo__/
 datasets/ATD-12K
 datasets/FlyingChairs
 datasets/QVI-960
+docs/*
+tests/*
 try.py
