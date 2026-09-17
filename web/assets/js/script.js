@@ -17,40 +17,29 @@ document.addEventListener('DOMContentLoaded', () => {
 // ── MAIN TOOL UPLOAD ──
 function triggerUpload(idx) { document.getElementById('fileInput' + idx).click(); }
 
-function handleFile(event, idx) {
-  const file = event.target.files[0];
+function loadFrame(file, idx) {
   if (!file) return;
+  const zone = document.getElementById('dropzone' + idx);
+  const preview = document.getElementById('preview' + idx);
   const reader = new FileReader();
   reader.onload = function(e) {
-    const zone = document.getElementById('dropzone' + idx);
-    const preview = document.getElementById('preview' + idx);
+    // Zone takes the image's own aspect ratio so the whole frame shows uncropped
+    preview.onload = () => { zone.style.aspectRatio = `${preview.naturalWidth} / ${preview.naturalHeight}`; };
     preview.src = e.target.result;
     preview.style.display = 'block';
-    const icon = zone.querySelector('.upload-icon'); if (icon) icon.style.display = 'none';
-    const label = zone.querySelector('.upload-label'); if (label) label.style.display = 'none';
-    const hint = zone.querySelector('.upload-hint'); if (hint) hint.style.display = 'none';
+    zone.classList.add('has-image');
   };
   reader.readAsDataURL(file);
 }
+
+function handleFile(event, idx) { loadFrame(event.target.files[0], idx); }
 
 function handleDragOver(e, zone) { e.preventDefault(); zone.classList.add('dragover'); }
 function handleDragLeave(zone) { zone.classList.remove('dragover'); }
 function handleDrop(e, idx) {
   e.preventDefault();
-  const zone = document.getElementById('dropzone' + idx);
-  zone.classList.remove('dragover');
-  const file = e.dataTransfer.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = function(ev) {
-    const preview = document.getElementById('preview' + idx);
-    preview.src = ev.target.result;
-    preview.style.display = 'block';
-    const icon = zone.querySelector('.upload-icon'); if (icon) icon.style.display = 'none';
-    const label = zone.querySelector('.upload-label'); if (label) label.style.display = 'none';
-    const hint = zone.querySelector('.upload-hint'); if (hint) hint.style.display = 'none';
-  };
-  reader.readAsDataURL(file);
+  document.getElementById('dropzone' + idx).classList.remove('dragover');
+  loadFrame(e.dataTransfer.files[0], idx);
 }
 
 // ── INTERPOLATE ──
@@ -87,6 +76,7 @@ async function triggerInterpolate() {
   preview.style.display = 'none';
   if (tag) tag.classList.add('hidden');
   zone.classList.remove('has-result');
+  zone.style.aspectRatio = '';
 
   // Cosmetic progress steps while the real request is in flight
   const step1 = setTimeout(() => { bar.style.width = '40%'; pct.textContent = '40%'; }, 100);
@@ -114,6 +104,7 @@ async function triggerInterpolate() {
     setTimeout(() => {
       wrap.classList.add('hidden');
 
+      preview.onload = () => { zone.style.aspectRatio = `${preview.naturalWidth} / ${preview.naturalHeight}`; };
       preview.src = result.result;
       preview.style.display = 'block';
       placeholder.classList.add('hidden');
