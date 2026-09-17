@@ -260,13 +260,17 @@ h4, h5, h6 {
   @apply border-solid border-purple-300 bg-purple-50/30;
 }
 
-/* ── Loading bar ── */
-.loading-bar {
-  height: 4px;
-  background-color: var(--color-purple-600);
-  border-radius: 2px;
-  width: 0;
-  transition: width 1.5s ease;
+/* ── Loading state: spinner takes over the output box ── */
+.output-loading {
+  display: none;
+}
+
+.output-zone.is-loading > .output-loading {
+  @apply flex;
+}
+
+.output-zone.is-loading > :not(.output-loading) {
+  display: none;
 }
 
 /* ── Frame previews (fill the zone, never crop) ── */

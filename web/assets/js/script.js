@@ -56,30 +56,19 @@ async function triggerInterpolate() {
     return;
   }
 
-  const wrap = document.getElementById('progressWrap');
-  const bar = document.getElementById('loadingBar');
-  const pct = document.getElementById('progressPct');
   const zone = document.getElementById('outputZone');
   const placeholder = document.getElementById('outputPlaceholder');
   const preview = document.getElementById('outputPreview');
-  const tag = document.getElementById('outputTag');
   const dlWrap = document.getElementById('downloadWrap');
   const dlBtn = dlWrap.querySelector('button');
 
-  // Reset UI
-  wrap.classList.remove('hidden');
+  // Reset UI, then hand the output box over to the spinner
   dlWrap.classList.add('hidden');
-  bar.style.width = '0';
-  pct.textContent = '0%';
   placeholder.classList.remove('hidden');
   preview.style.display = 'none';
-  if (tag) tag.classList.add('hidden');
   zone.classList.remove('has-result');
   zone.style.aspectRatio = '';
-
-  // Cosmetic progress steps while the real request is in flight
-  const step1 = setTimeout(() => { bar.style.width = '40%'; pct.textContent = '40%'; }, 100);
-  const step2 = setTimeout(() => { bar.style.width = '75%'; pct.textContent = '75%'; }, 900);
+  zone.classList.add('is-loading');
 
   try {
     const response = await fetch(INTERPOLATE_ENDPOINT, {
@@ -95,42 +84,28 @@ async function triggerInterpolate() {
     const result = await response.json();
     if (!result.success) throw new Error(result.error || 'Interpolation failed');
 
-    clearTimeout(step1);
-    clearTimeout(step2);
-    bar.style.width = '100%';
-    pct.textContent = '100%';
+    preview.onload = () => { zone.style.aspectRatio = `${preview.naturalWidth} / ${preview.naturalHeight}`; };
+    preview.src = result.result;
+    preview.style.display = 'block';
+    zone.classList.add('has-result');
 
-    setTimeout(() => {
-      wrap.classList.add('hidden');
-
-      preview.onload = () => { zone.style.aspectRatio = `${preview.naturalWidth} / ${preview.naturalHeight}`; };
-      preview.src = result.result;
-      preview.style.display = 'block';
-      placeholder.classList.add('hidden');
-      if (tag) tag.classList.remove('hidden');
-      zone.classList.add('has-result');
-
-      // Wire download button — result is a PNG data-URI regardless of what the label says
-      dlBtn.onclick = () => {
-        const a = document.createElement('a');
-        a.href = result.result;
-        a.download = 'douga.png';
-        a.click();
-      };
-      dlWrap.classList.remove('hidden');
-
-    }, 300);
+    // Wire download button — result is a PNG data-URI regardless of what the label says
+    dlBtn.onclick = () => {
+      const a = document.createElement('a');
+      a.href = result.result;
+      a.download = 'douga.png';
+      a.click();
+    };
+    dlWrap.classList.remove('hidden');
 
   } catch (err) {
-    clearTimeout(step1);
-    clearTimeout(step2);
-    wrap.classList.add('hidden');
-    placeholder.classList.remove('hidden');
     placeholder.innerHTML = `
       <svg class="w-8 h-8 stroke-danger-text" viewBox="0 0 24 24" fill="none" stroke-width="1.5">
         <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
       </svg>
       <span class="text-danger-text font-semibold">Error: ${err.message}</span>`;
+  } finally {
+    zone.classList.remove('is-loading');
   }
 }
 

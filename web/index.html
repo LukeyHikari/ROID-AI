@@ -112,6 +112,10 @@
                 </svg>
                 <span class="font-medium">In-between frame<br>appears here</span>
               </div>
+              <div class="output-loading flex-col items-center gap-3 text-text-secondary text-base text-center">
+                <div class="w-11 h-11 rounded-full border-4 border-purple-100 border-t-purple-600 animate-spin"></div>
+                <span class="font-medium">Interpolating frames…</span>
+              </div>
               <img class="output-preview" id="outputPreview" alt="Generated frame" />
             </div>
             <div class="text-xs sm:text-sm font-bold tracking-wider uppercase text-center pt-3 text-purple-600">Douga · Output</div>
@@ -155,17 +159,6 @@
             </svg>
             Interpolate Frame
           </button>
-        </div>
-
-        <!-- Progress bar -->
-        <div id="progressWrap" class="hidden mt-6 max-w-lg mx-auto">
-          <div class="flex justify-between mb-2">
-            <span class="text-sm text-text-secondary">Processing frames…</span>
-            <span id="progressPct" class="text-sm text-purple-600 font-semibold spec-mono">0%</span>
-          </div>
-          <div class="bg-purple-50 rounded-md overflow-hidden h-1.5">
-            <div class="loading-bar" id="loadingBar"></div>
-          </div>
         </div>
 
         <!-- Download button (hidden until result) -->
