@@ -72,7 +72,6 @@ async function triggerInterpolate() {
   bar.style.width = '0';
   pct.textContent = '0%';
   placeholder.classList.remove('hidden');
-  placeholder.style.display = 'flex';
   preview.style.display = 'none';
   if (tag) tag.classList.add('hidden');
   zone.classList.remove('has-result');
@@ -127,7 +126,6 @@ async function triggerInterpolate() {
     clearTimeout(step2);
     wrap.classList.add('hidden');
     placeholder.classList.remove('hidden');
-    placeholder.style.display = 'flex';
     placeholder.innerHTML = `
       <svg class="w-8 h-8 stroke-danger-text" viewBox="0 0 24 24" fill="none" stroke-width="1.5">
         <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
