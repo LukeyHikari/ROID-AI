@@ -59,12 +59,12 @@
   </nav>
 
   <!-- HERO -->
-  <section class="py-20 lg:py-28 text-center relative bg-dot-grid bg-lavender-bg border-b border-border scroll-mt-20" id="tool">
+  <section class="py-20 lg:py-28 text-center relative bg-dot-grid bg-lavender-bg border-b border-border" id="tool">
     <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
       <div class="fade-up fade-up-1">
         <span class="text-xs sm:text-sm font-bold tracking-widest uppercase text-purple-600 mb-3 inline-block">ROI-Guided Deformable Convolutions</span>
       </div>
-      <h1 class="font-display font-bold text-5xl sm:text-6xl lg:text-7xl xl:text-7xl tracking-tight leading-[1.08] text-text-primary mb-4 fade-up fade-up-2">
+      <h1 class="text-5xl sm:text-6xl lg:text-7xl leading-[1.08] text-text-primary mb-4 fade-up fade-up-2">
         Automated Anime<br><span class="text-purple-600">In-Betweening</span>
       </h1>
       <p class="text-lg sm:text-xl lg:text-2xl text-text-secondary max-w-3xl mx-auto mb-9 leading-relaxed fade-up fade-up-3">
@@ -72,9 +72,9 @@
       </p>
 
       <!-- TOOL CARD -->
-      <div class="card-base rounded-3xl p-7 lg:p-9 max-w-6xl xl:max-w-7xl mx-auto fade-up fade-up-3">
+      <div class="card-base p-7 lg:p-9 max-w-6xl xl:max-w-7xl mx-auto fade-up fade-up-3">
         <!-- 3-col: Frame 0 | Output | Frame 1 -->
-        <div class="frames-row-grid grid grid-cols-1 md:grid-cols-[1fr_48px_1fr_48px_1fr] gap-4 md:gap-0 items-stretch">
+        <div class="grid grid-cols-1 md:grid-cols-[1fr_48px_1fr_48px_1fr] gap-4 md:gap-0 items-stretch">
 
           <!-- Frame 0 -->
           <div class="flex flex-col">
@@ -95,7 +95,7 @@
           </div>
 
           <!-- Arrow -->
-          <div class="frame-arrow-cell flex items-center justify-center w-12 shrink-0 mx-auto">
+          <div class="flex items-center justify-center w-12 mx-auto">
             <svg class="w-6 h-6 stroke-purple-300" viewBox="0 0 24 24" fill="none" stroke-width="2">
               <polyline points="9 18 15 12 9 6" />
             </svg>
@@ -122,7 +122,7 @@
           </div>
 
           <!-- Arrow -->
-          <div class="frame-arrow-cell flex items-center justify-center w-12 shrink-0 mx-auto">
+          <div class="flex items-center justify-center w-12 mx-auto">
             <svg class="w-6 h-6 stroke-purple-300" viewBox="0 0 24 24" fill="none" stroke-width="2">
               <polyline points="9 18 15 12 9 6" />
             </svg>
@@ -163,7 +163,7 @@
 
         <!-- Download button (hidden until result) -->
         <div id="downloadWrap" class="hidden text-center mt-6">
-          <p class="text-sm font-semibold text-purple-700 mb-3 spec-mono">✓ Interpolated frame ready</p>
+          <p class="text-sm font-semibold text-purple-600 mb-3">✓ Interpolated frame ready</p>
           <button class="btn-primary text-base px-8 py-3.5">
             ↓ Download Douga (<span class="spec-mono">JPG</span>)
           </button>
@@ -174,15 +174,15 @@
   </section>
 
   <!-- HOW IT WORKS (WHITE BG) -->
-  <section class="py-20 lg:py-28 bg-white border-b border-border scroll-mt-20" id="how-it-works">
+  <section class="py-20 lg:py-28 bg-white border-b border-border" id="how-it-works">
     <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
-      <div class="section-heading mb-12 lg:mb-16">
+      <div class="section-heading">
         <h2>How ROID-AI Works</h2>
         <p>From two keyframes to a production-ready in-between in four steps</p>
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
 
-        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+        <div class="card-base p-8 lg:p-9 text-center">
           <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
             1
           </div>
@@ -190,7 +190,7 @@
           <p class="text-base text-text-secondary leading-relaxed">Provide two fully composited <span class="spec-mono">JPG</span> keyframes at <span class="spec-mono">1920×1080</span> from your animation timeline.</p>
         </div>
 
-        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+        <div class="card-base p-8 lg:p-9 text-center">
           <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
             2
           </div>
@@ -198,7 +198,7 @@
           <p class="text-base text-text-secondary leading-relaxed">The model segments color regions and recurrently refines bidirectional optical flow between frames.</p>
         </div>
 
-        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+        <div class="card-base p-8 lg:p-9 text-center">
           <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
             3
           </div>
@@ -206,7 +206,7 @@
           <p class="text-base text-text-secondary leading-relaxed">Color filters and motion magnitude maps identify high-priority regions of the frame for synthesis.</p>
         </div>
 
-        <div class="card-base rounded-2xl p-8 lg:p-9 text-center bg-lavender-bg/30 border border-border hover:border-purple-300 hover:bg-lavender-bg/60 transition-all">
+        <div class="card-base p-8 lg:p-9 text-center">
           <div class="w-14 h-14 bg-purple-50 border border-purple-200 rounded-full flex items-center justify-center font-bold text-lg text-purple-600 mx-auto mb-5 spec-mono">
             4
           </div>
@@ -219,9 +219,9 @@
   </section>
 
   <!-- GALLERY (LAVENDER DOT-GRID BG) -->
-  <section class="py-20 lg:py-28 bg-lavender-bg bg-dot-grid border-b border-border scroll-mt-20" id="gallery">
+  <section class="py-20 lg:py-28 bg-lavender-bg bg-dot-grid border-b border-border" id="gallery">
     <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
-      <div class="section-heading mb-12 lg:mb-16">
+      <div class="section-heading">
         <h2>Example Outputs</h2>
         <p>Inspect keyframe pairs and their model-synthesized douga in-between frames</p>
       </div>
@@ -229,7 +229,7 @@
       <div class="flex flex-col gap-8 max-w-6xl mx-auto" id="galleryGrid">
 
         <!-- Example card 1 -->
-        <div class="gallery-card bg-card-bg">
+        <div class="gallery-card">
           <div class="gallery-row">
             <div class="gallery-cell">
               <img src="assets/images/ex1-frame1.png" alt="Example 1 — Genga A" />
@@ -250,7 +250,7 @@
         </div>
 
         <!-- Example card 2 -->
-        <div class="gallery-card bg-card-bg">
+        <div class="gallery-card">
           <div class="gallery-row">
             <div class="gallery-cell">
               <img src="assets/images/ex2-frame1.png" alt="Example 2 — Genga A" />
@@ -271,7 +271,7 @@
         </div>
 
         <!-- Example card 3 -->
-        <div class="gallery-card bg-card-bg">
+        <div class="gallery-card">
           <div class="gallery-row">
             <div class="gallery-cell">
               <img src="assets/images/ex3-frame1.png" alt="Example 3 — Genga A" />
@@ -296,9 +296,9 @@
   </section>
 
   <!-- SCOPE (WHITE BG) -->
-  <section class="py-20 lg:py-28 bg-white border-b border-border scroll-mt-20" id="scope">
+  <section class="py-20 lg:py-28 bg-white border-b border-border" id="scope">
     <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
-      <div class="section-heading mb-12 lg:mb-16">
+      <div class="section-heading">
         <h2>Scope &amp; Limitations</h2>
         <p>Know what the model supports before you begin</p>
       </div>
@@ -363,9 +363,9 @@
   </section>
 
   <!-- FAQ (LAVENDER DOT-GRID BG) -->
-  <section class="py-20 lg:py-28 bg-lavender-bg bg-dot-grid border-b border-border scroll-mt-20" id="faq">
+  <section class="py-20 lg:py-28 bg-lavender-bg bg-dot-grid border-b border-border" id="faq">
     <div class="max-w-7xl mx-auto px-6 lg:px-8 w-full">
-      <div class="section-heading mb-12 lg:mb-16">
+      <div class="section-heading">
         <h2>Frequently Asked Questions</h2>
         <p>Everything you need to know before using ROID-AI in your production pipeline</p>
       </div>

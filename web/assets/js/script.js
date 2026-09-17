@@ -298,11 +298,3 @@ function prevGallerySet() {
   const prev = currentGallerySet <= 1 ? 3 : currentGallerySet - 1;
   switchGalleryTab(prev);
 }
-
-// ── SMOOTH SCROLL ──
-document.querySelectorAll('a[href^="#"]').forEach(a => {
-  a.addEventListener('click', e => {
-    const target = document.querySelector(a.getAttribute('href'));
-    if (target) { e.preventDefault(); target.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
-  });
-});
