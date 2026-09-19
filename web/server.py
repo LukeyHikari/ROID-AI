@@ -38,7 +38,7 @@ app = Flask(__name__)
 CORS(app)
 
 # ── Load models once at startup ───────────────────────────────────────────────
-CHECKPOINT = os.path.join(PROJECT_ROOT, 'checkpoints', 'ATD12K', '40.pth')
+CHECKPOINT = os.path.join(PROJECT_ROOT, 'checkpoints', 'ATD12K', 'roidai_final.pth')
 
 # train/atd_12k.py normalises with these; the model undoes it internally
 # (ROIDAI._to_255). ToTensor alone left every pixel offset by +MEAN.

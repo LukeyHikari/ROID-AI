@@ -226,3 +226,4 @@ try.py
 web/debug_flows/*
 checkpoints/ATD12K/*
 checkpoints/QVI960/*
+outputs/
