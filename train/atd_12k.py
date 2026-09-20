@@ -251,15 +251,21 @@ def build_model(args, device):
             "See train/qvi_960.py's docstring for the module tree expected."
         ) from exc
 
-    model = ROIDAI(path=None).to(device)
+    kw = dict(synth_levels=(0, 1, 2), use_upsample_tail=False) if args.full_res_synth else {}
+    model = ROIDAI(path=None, **kw).to(device)
 
     if args.part2_ckpt:
         ckpt = torch.load(args.part2_ckpt, map_location=device, weights_only=False)
         state = extract_state(ckpt)
         describe_loaded(args.part2_ckpt, ckpt)
         # strict=True: Part 2's output holds all four submodules, so any
-        # mismatch here means the wrong checkpoint, not an expected gap.
-        model.load_state_dict(state, strict=True)
+        # mismatch here means the wrong checkpoint, not an expected gap. The one
+        # exception is --full_res_synth, which removes the upsample tail, so the
+        # tail's tensors in the checkpoint have nowhere to go.
+        result = model.load_state_dict(state, strict=not args.full_res_synth)
+        if args.full_res_synth:
+            print(f"  --full_res_synth: {len(result.missing_keys)} missing, "
+                  f"{len(result.unexpected_keys)} unexpected keys (the upsample tail)")
         print(f"  loaded {args.part2_ckpt}")
     else:
         print("  WARNING: --part2_ckpt not given; fine-tuning from random "
@@ -275,6 +281,32 @@ def build_model(args, device):
     print(f"  trainable parameters: {sum(p.numel() for p in params):,} of "
           f"{total:,} (flownet frozen)")
     return model, params
+
+
+def build_loss(args, device):
+    """L1, optionally plus a weighted LPIPS term.
+
+    LPIPS wants RGB in [-1, 1]; Parts 2-3 hand the model images with the dataset
+    mean subtracted and std=1, so the mean goes back on before rescaling.
+    """
+    if args.lpips_weight <= 0:
+        return frame_l1_loss
+    import lpips as lpips_lib
+    net = lpips_lib.LPIPS(net=args.lpips_net).to(device)
+    for p in net.parameters():
+        p.requires_grad = False
+    net.eval()
+    mean = torch.tensor(MEAN, device=device).view(1, 3, 1, 1)
+
+    def to_lpips(x):
+        return ((x + mean).clamp(0, 1) * 2) - 1
+
+    def loss_fn(output, gt):
+        return (frame_l1_loss(output, gt)
+                + args.lpips_weight * net(to_lpips(output), to_lpips(gt)).mean())
+
+    print(f"  loss: L1 + {args.lpips_weight} x LPIPS({args.lpips_net})")
+    return loss_fn
 
 
 def forward_model(model, I0, I1, F12i, F21i, t, roi):
@@ -321,6 +353,17 @@ def main():
 
     ap.add_argument('--num_workers', type=int, default=8)
     ap.add_argument('--no_roi', action='store_true', help='ablation')
+    ap.add_argument('--lpips_weight', type=float, default=0.0,
+                    help='weight on an LPIPS term added to the L1 loss (0 = pixel loss only, '
+                         'the spec configuration). 0.1 is the usual starting point; expect PSNR '
+                         'to drop slightly while LPIPS and line fidelity improve.')
+    ap.add_argument('--lpips_net', default='vgg', choices=['vgg', 'alex'],
+                    help='backbone for the LPIPS term. Score with the OTHER one, or a model '
+                         'trained against a network flatters itself when measured by it.')
+    ap.add_argument('--full_res_synth', action='store_true',
+                    help="GridNet consumes p1/p2/p3 with no upsample tail, i.e. baseline "
+                         "AnimeInterp's full-resolution top row. ~1.6x peak memory, so lower "
+                         "--batch_size and raise --accum_steps to keep the effective batch.")
     ap.add_argument('--allow_partial_flow', action='store_true',
                     help='train even though some clips lack SGM flow (default: '
                          'refuse, so an unfinished preprocessing run is not '
@@ -375,6 +418,7 @@ def main():
     model = nn.DataParallel(model) if torch.cuda.device_count() > 1 else model
     core = model.module if isinstance(model, nn.DataParallel) else model
 
+    loss_fn = build_loss(args, device)
     optimizer = optim.Adam(params, lr=args.lr)   # no weight decay, no scheduler
 
     nonfinite = 0
@@ -411,7 +455,7 @@ def main():
             roi = None if args.no_roi else batch['roi'].to(device, non_blocking=True)
 
             output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi)
-            loss = frame_l1_loss(output[0], IT)
+            loss = loss_fn(output[0], IT)
 
             # A non-finite loss poisons every weight on backward, after which
             # training keeps reporting "success" while every checkpoint written

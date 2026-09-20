@@ -86,8 +86,14 @@ class ROIDAI(nn.Module):
     """
 
     def __init__(self, path=None, args=None, alpha=0.4, iters=12,
-                 mean=MEAN, std=STD, blend_levels=5):
+                 mean=MEAN, std=STD, blend_levels=5,
+                 synth_levels=SYNTH_LEVELS, use_upsample_tail=True):
         super().__init__()
+        # Which pyramid levels Stage 14 consumes. Default p2/p3/p4 with a
+        # learnable upsample tail; (0, 1, 2) with use_upsample_tail=False is
+        # baseline AnimeInterp's full-resolution top row, which costs ~1.6x
+        # peak memory -- see the SYNTH_LEVELS comment above.
+        self.synth_levels = tuple(synth_levels)
         self.alpha = alpha          # Stage 11 texture weight; motion gets 1-alpha
         self.iters = iters          # Stage 9 refinement count T
 
@@ -99,7 +105,7 @@ class ROIDAI(nn.Module):
         self.fwarp = ForwardWarp('summation')       # Stage 13
         # 512 = 256*2 per level (concat of both warp directions).  The tail is
         # needed because SYNTH_LEVELS starts at p2, i.e. half input resolution.
-        self.synnet = GridNet(6, 512, 512, 512, 3, use_upsample_tail=True)
+        self.synnet = GridNet(6, 512, 512, 512, 3, use_upsample_tail=use_upsample_tail)
         self.fpn_to_rgb = FPNToRGB(256, 3)          # Stage 15 blend counterpart
         self.blend = LaplacianBlend(num_levels=blend_levels)
 
@@ -233,7 +239,7 @@ class ROIDAI(nn.Module):
         # -- Stage 12: temporal + per-level spatial flow scaling --------------
         # Only the levels actually consumed: feat_ext is built with
         # levels=(1,2,3,4), so feat0[4] (p5) is None and must not be indexed.
-        levels = tuple(sorted({*SYNTH_LEVELS, BLEND_LEVEL}))
+        levels = tuple(sorted({*self.synth_levels, BLEND_LEVEL}))
         sizes = [tuple(feat0[i].shape[-2:]) for i in levels]
         f0, f1 = scale_flows_for_pyramid(F12, F21, sizes, t=tb)
         flows_0 = dict(zip(levels, f0))
@@ -247,13 +253,13 @@ class ROIDAI(nn.Module):
         # top row -- warping first keeps detail a p2-resolution warp would lose.
         rgb_t = torch.cat([self._splat_normalised(I0, flows_0[BLEND_LEVEL]),
                            self._splat_normalised(I1, flows_1[BLEND_LEVEL])], dim=1)
-        top = warps_0[SYNTH_LEVELS[0]].shape[-2:]
+        top = warps_0[self.synth_levels[0]].shape[-2:]
         if rgb_t.shape[-2:] != top:
             rgb_t = F.interpolate(rgb_t, size=top, mode='bilinear',
                                   align_corners=False)
 
         # -- Stage 14: DCNv2 GridNet ------------------------------------------
-        grid_in = [torch.cat([warps_0[i], warps_1[i]], dim=1) for i in SYNTH_LEVELS]
+        grid_in = [torch.cat([warps_0[i], warps_1[i]], dim=1) for i in self.synth_levels]
         gridnet_rgb = self.synnet(rgb_t, *grid_in, fused_roi_map=fused_roi,
                                   target_size=(Hp, Wp))
 
