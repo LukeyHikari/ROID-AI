@@ -508,8 +508,10 @@ def main():
                 f"Time: {mins:.2f} min")
 
         if valloader is not None:
-            val_l1, val_psnr = evaluate(model, valloader, device, args)
+            val_l1, val_psnr, val_lpips = evaluate(model, valloader, device, args)
             line += f" | val_L1: {val_l1:.6f} val_PSNR: {val_psnr:.3f} dB"
+            if val_lpips is not None:
+                line += f" val_LPIPS: {val_lpips:.3f}"
 
         print(line)
         with open(args.log_file, 'a') as f:
@@ -535,10 +537,37 @@ def main():
           f"evaluation/inference.")
 
 
+_EVAL_LPIPS = {}
+
+
+def _eval_lpips_net(device):
+    """AlexNet LPIPS for scoring, built once. AlexNet on purpose: --lpips_net trains
+    against VGG by default, and a model scored by the network it trained on flatters
+    itself. Returns None if the lpips package is missing, so validation still runs."""
+    if 'net' not in _EVAL_LPIPS:
+        try:
+            import lpips as lpips_lib
+            net = lpips_lib.LPIPS(net='alex', verbose=False).to(device).eval()
+            for p in net.parameters():
+                p.requires_grad = False
+            _EVAL_LPIPS['net'] = net
+        except ImportError:
+            print("  (lpips not installed; validation reports L1 and PSNR only)")
+            _EVAL_LPIPS['net'] = None
+    return _EVAL_LPIPS['net']
+
+
 @torch.no_grad()
 def evaluate(model, loader, device, args):
-    """Mean L1 and PSNR on the held-out split."""
+    """Mean L1, PSNR and LPIPS on the held-out split.
+
+    LPIPS is reported x100, the scale the published comparison table uses, or
+    None when the lpips package is unavailable.
+    """
     model.eval()
+    net = _eval_lpips_net(device)
+    mean = torch.tensor(MEAN, device=device).view(1, 3, 1, 1)
+    lpips_total = 0.0
     l1_total, psnr_total, n = 0.0, 0.0, 0
     for batch in loader:
         I0 = batch['I0'].to(device)
@@ -550,9 +579,14 @@ def evaluate(model, loader, device, args):
         output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi)
         l1_total += frame_l1_loss(output[0], IT).item()
         psnr_total += psnr(output[0], IT)
+        if net is not None:
+            a = ((output[0] + mean).clamp(0, 1) * 2) - 1
+            b = ((IT + mean).clamp(0, 1) * 2) - 1
+            lpips_total += float(net(a, b).mean()) * 100
         n += 1
     model.train()
-    return l1_total / max(n, 1), psnr_total / max(n, 1)
+    n = max(n, 1)
+    return l1_total / n, psnr_total / n, (lpips_total / n if net is not None else None)
 
 
 if __name__ == '__main__':

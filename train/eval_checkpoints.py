@@ -63,25 +63,47 @@ def main():
           f"split at {np.median(motion):.2f}")
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    model = ROIDAI(None).to(device).eval()
     mean = torch.tensor(MEAN).view(1, 3, 1, 1).to(device)
+    try:
+        import lpips as lpips_lib
+        # AlexNet, not VGG: --lpips_weight trains against VGG by default, and a
+        # model scored by the network it trained on flatters itself.
+        lp = lpips_lib.LPIPS(net='alex', verbose=False).to(device).eval()
+    except ImportError:
+        lp = None
+        print("lpips not installed: reporting PSNR only (pip install lpips)")
 
-    print(f"\n{'checkpoint':28s} {'all':>9s} {'low motion':>12s} {'high motion':>12s}")
+    print(f"\n{'checkpoint':30s} {'PSNR all':>9s} {'low':>7s} {'high':>7s}"
+          + (f" {'LPIPS all':>10s} {'low':>7s} {'high':>7s}" if lp else ''))
     for path in args.ckpt:
-        model.load_state_dict(extract_state(torch.load(path, map_location=device,
-                                                       weights_only=False)), strict=True)
-        vals = []
+        ckpt = torch.load(path, map_location=device, weights_only=False)
+        # A --full_res_synth checkpoint has no upsample tail, so it needs the
+        # matching architecture; its training args record which it was.
+        full_res = bool((ckpt.get('args') or {}).get('full_res_synth')) if isinstance(ckpt, dict) else False
+        kw = dict(synth_levels=(0, 1, 2), use_upsample_tail=False) if full_res else {}
+        model = ROIDAI(None, **kw).to(device).eval()
+        model.load_state_dict(extract_state(ckpt), strict=True)
+
+        psnrs, lpipses = [], []
         for s in samples:
             t = {k: s[k].unsqueeze(0).to(device) for k in ('I0', 'IT', 'I1', 'F12i', 'F21i', 'roi')}
             with torch.no_grad():
                 out = model(t['I0'], t['I1'], t['F12i'], t['F21i'], FIXED_T,
                             roi_texture_map=t['roi'])[0]
-            a = (out + mean).clamp(0, 1).cpu().numpy()
-            b = (t['IT'] + mean).clamp(0, 1).cpu().numpy()
-            vals.append(10 * np.log10(1.0 / max(np.mean((a - b) ** 2), 1e-12)))
-        v = np.array(vals)
-        print(f"{os.path.basename(path):28s} {v.mean():6.2f} dB {v[low].mean():9.2f} dB "
-              f"{v[high].mean():9.2f} dB", flush=True)
+                a, b = (out + mean).clamp(0, 1), (t['IT'] + mean).clamp(0, 1)
+                psnrs.append(float(10 * torch.log10(1.0 / ((a - b) ** 2).mean().clamp_min(1e-12))))
+                if lp is not None:
+                    lpipses.append(float(lp(a * 2 - 1, b * 2 - 1).mean()) * 100)   # x1e2, table scale
+        p = np.array(psnrs)
+        name = os.path.join(os.path.basename(os.path.dirname(path)), os.path.basename(path))
+        line = f"{name:30s} {p.mean():7.2f}dB {p[low].mean():7.2f} {p[high].mean():7.2f}"
+        if lp is not None:
+            q = np.array(lpipses)
+            line += f" {q.mean():10.2f} {q[low].mean():7.2f} {q[high].mean():7.2f}"
+        print(line + ("  (full-res assembly)" if full_res else ''), flush=True)
+        del model
+        if device == 'cuda':
+            torch.cuda.empty_cache()
 
 
 if __name__ == '__main__':
