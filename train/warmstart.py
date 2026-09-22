@@ -36,9 +36,9 @@ thesis contributions and are what Stage A exists to train.
 
 `vgg` -- untouched. Already ImageNet-pretrained via torchvision.
 
-The checkpoint's `feat_ext` and `synnet` are deliberately ignored: ours are
-different architectures (an FPN head, and a DCNv2 GridNet with different
-channel widths), so nothing there is loadable.
+The checkpoint's `feat_ext` and `synnet` are ignored by this Part 1 script.
+They are loaded into the synthesis path at the start of Part 2 by
+`load_animeinterp_synthesis` below (option 3).
 
 Caveat worth stating: shape compatibility is not semantic compatibility. These
 weights were trained against correlation volumes built from `BasicEncoder`
@@ -112,6 +112,52 @@ def merge(theirs, ours):
 
     untouched = [k for k in ours if k not in theirs]
     return merged, (full, partial, skipped, untouched)
+
+
+def load_animeinterp_synthesis(model, path='checkpoints/anime_interp_full.ckpt'):
+    """Warm-start ROIDAI's synthesis path (option 3) from AnimeInterp's weights.
+
+    Copies `feat_ext` into `model.ai_feat` by key, and `synnet` into
+    `model.synnet` block by block: within each block the non-DCN-control
+    tensors line up in order and shape with AnimeInterp's plain convs (the
+    layout the warm-start test verified). DCN offset/mask predictors and ROI
+    gates keep their neutral init. The GridNet head takes 8 input channels
+    against AnimeInterp's 6; the 2 extra hole-mask channels stay at zero.
+
+    Everything else (flownet, feat_ext, fpn_proj, fpn_to_rgb, gates) is left as
+    it is, so call this after loading the Part 1 flownet.
+    """
+    state = torch.load(path, map_location='cpu', weights_only=False)
+    state = state.get('model_state_dict', state)
+    ai = {(k[7:] if k.startswith('module.') else k): v for k, v in state.items()}
+
+    model.ai_feat.load_state_dict(
+        {k[len('feat_ext.'):]: v for k, v in ai.items() if k.startswith('feat_ext.')}, strict=True)
+
+    ours = model.synnet.state_dict()
+    blocks = {}
+    for k in ours:
+        if 'offset_mask_predictor' not in k and 'roi_gate' not in k:
+            blocks.setdefault(k.split('.')[0], []).append(k)
+    new = dict(ours)
+    n = 0
+    for blk, keys in blocks.items():
+        theirs = [k for k in ai if k.startswith(f'synnet.{blk}.')]
+        if len(theirs) != len(keys):
+            raise SystemExit(f"GridNet block {blk}: {len(keys)} tensors here, "
+                             f"{len(theirs)} in {path}")
+        for ko, ka in zip(keys, theirs):
+            src, dst = ai[ka], ours[ko]
+            if src.shape == dst.shape:
+                new[ko] = src.clone()
+            elif src.dim() == 4 and src.shape[0] == dst.shape[0] and src.shape[1] < dst.shape[1]:
+                new[ko] = torch.zeros_like(dst)
+                new[ko][:, :src.shape[1]] = src     # extra input channels stay 0
+            else:
+                raise SystemExit(f"{ko} {tuple(dst.shape)} vs {ka} {tuple(src.shape)}")
+            n += 1
+    model.synnet.load_state_dict(new, strict=True)
+    print(f"  warm start: ai_feat and {n} GridNet tensors from {path}")
 
 
 def main():

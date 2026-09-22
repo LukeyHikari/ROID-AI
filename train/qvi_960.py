@@ -5,8 +5,17 @@ Trains the synthesis path (``feat_ext`` + ``synnet``) on real video triplets
 while the flow network stays frozen at what Part 1 produced.
 
     load rfr_stage_c.pth -> model.flownet (strict=False)
+    warm-start ai_feat + synnet from AnimeInterp (option 3)
     freeze flownet
-    for 200 epochs:  output = model(I0, I1, None, None, t);  L1(output[0], I_t)
+    for 200 epochs:  output = model(I0, I1, None, None, t);  L1 + 0.1 LPIPS
+
+Option 3 changes (see models/ROIDAI.py): the synthesis path starts from
+AnimeInterp's feature extractor and GridNet (``--animeinterp_ckpt``, pass ''
+to start from random), the loss adds 0.1 x LPIPS(vgg) (``--lpips_weight 0``
+for L1 only), gradients are clipped to ``GRAD_CLIP``, and the best epoch by
+validation PSNR is kept as ``best.pth``. Frames are resized to 640x360, the
+spec's 16:9 size; the first run passed 640x400, which stretched every frame
+vertically by 11 percent.
 
 Two details the spec calls out explicitly, both of them easy to get wrong:
 
@@ -70,7 +79,7 @@ from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
                               export_final, extract_state,
                               load_newest_valid, numbered_checkpoints,
                               prune_checkpoints)
-from train.losses import frame_l1_loss, psnr                     # noqa: E402
+from train.losses import build_frame_loss, frame_l1_loss, psnr  # noqa: E402
 from train.roi_texture import roi_map_from_pair                  # noqa: E402
 
 # docs/training_pipeline.md, Part 2 table [LOCKED]
@@ -82,6 +91,7 @@ MILESTONES = [100, 150]      # not [45, 90] — the reference script's values
 LR_GAMMA = 0.1
 TRAIN_SIZE = (640, 360)      # (W, H)
 TRAIN_CROP = (352, 352)      # (H, W)
+GRAD_CLIP = 1.0              # max total grad norm per step, as in Part 3
 BATCH_SIZE = 4               # reference value; a CLI parameter, not a constant
 
 IMAGE_EXTS = ('*.png', '*.jpg', '*.jpeg', '*.bmp')
@@ -285,6 +295,12 @@ def build_model(args, device):
         print("  WARNING: --rfr_ckpt not given; flownet starts from random "
               "weights and is then frozen, which trains synthesis against noise.")
 
+    if args.animeinterp_ckpt:
+        from train.warmstart import load_animeinterp_synthesis
+        load_animeinterp_synthesis(model, args.animeinterp_ckpt)
+    else:
+        print("  WARNING: --animeinterp_ckpt '' -- synthesis starts from random weights.")
+
     # Freeze by iterating parameters — see the module docstring on why setting
     # the attribute on the module does nothing. Recursive, so the nested FPN and
     # its VGG-19 are covered.
@@ -308,8 +324,9 @@ def build_model(args, device):
     return model, trainable
 
 
-def forward_model(model, I0, I1, t, roi):
+def forward_model(model, I0, I1, t, roi, amp=False):
     """One forward pass. ``F12i``/``F21i`` are None — Part 2 uses no SGM flow.
+    ``amp`` runs it under bfloat16 autocast; the output comes back float32.
 
     The Gabor ROI map is computed in the dataloader and passed in, rather than
     being derived inside the model from I0/I1. Three reasons, in order of weight:
@@ -330,7 +347,9 @@ def forward_model(model, I0, I1, t, roi):
     receive the map through; it is settled, and the spec's signature now carries
     ``roi_texture_map``.
     """
-    return model(I0, I1, None, None, t, roi_texture_map=roi)
+    with torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
+        out = model(I0, I1, None, None, t, roi_texture_map=roi)
+    return (out[0].float(),) + tuple(out[1:])
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +364,13 @@ def main():
                     help='optional held-out clips for L1/PSNR logging')
     ap.add_argument('--rfr_ckpt', default='checkpoints/RFR/rfr_stage_c.pth',
                     help="Part 1 output; loaded into flownet with strict=False")
+    ap.add_argument('--animeinterp_ckpt', default='checkpoints/anime_interp_full.ckpt',
+                    help="warm-starts ai_feat and synnet (option 3); '' for random init")
+    ap.add_argument('--lpips_weight', type=float, default=0.1,
+                    help='weight on an LPIPS term added to the L1 loss (0 = L1 only)')
+    ap.add_argument('--lpips_net', default='vgg', choices=['vgg', 'alex'])
+    ap.add_argument('--amp', action='store_true',
+                    help='bfloat16 autocast (needs an Ampere or newer GPU)')
     ap.add_argument('--checkpoint_dir', default='checkpoints/QVI960')
     ap.add_argument('--resume', default=None,
                     help='checkpoint to resume from (default: latest in --checkpoint_dir)')
@@ -377,6 +403,11 @@ def main():
     np.random.seed(args.seed)
     random.seed(args.seed)
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    if args.amp and not (device == 'cuda' and torch.cuda.is_bf16_supported()):
+        raise SystemExit("--amp needs a CUDA GPU with bfloat16 support (Ampere or newer)")
+    if abs(args.resize[0] / args.resize[1] - 16 / 9) > 0.02:
+        print(f"  WARNING: --resize {tuple(args.resize)} is not 16:9; QVI-960 is 1920x1080, "
+              f"so frames will be stretched.")
     os.makedirs(args.checkpoint_dir, exist_ok=True)
 
     print("PART 2 / QVI-960")
@@ -408,12 +439,14 @@ def main():
     model = nn.DataParallel(model) if torch.cuda.device_count() > 1 else model
     core = model.module if isinstance(model, nn.DataParallel) else model
 
+    loss_fn = build_frame_loss(args.lpips_weight, args.lpips_net, MEAN, device)
     optimizer = optim.Adam(trainable, lr=args.lr)     # no weight decay, per spec
     scheduler = optim.lr_scheduler.MultiStepLR(optimizer, milestones=args.milestones,
                                                gamma=LR_GAMMA)
 
     nonfinite = 0
     start_epoch = 0
+    best = float('-inf')
     candidates = ([args.resume] if args.resume
                   else ([] if args.no_auto_resume
                         else numbered_checkpoints(args.checkpoint_dir)))
@@ -423,6 +456,7 @@ def main():
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
         start_epoch = ckpt['epoch'] + 1
+        best = ckpt.get('best', best)
         print(f"  resumed {resume_path}; continuing from epoch {start_epoch}")
         describe_loaded(resume_path, ckpt)
 
@@ -446,8 +480,8 @@ def main():
             # (N, 1, 1, 1) so it broadcasts against feature maps.
             t = batch['t'].view(-1, 1, 1, 1).float().to(device, non_blocking=True)
 
-            output = forward_model(model, I0, I1, t, roi)
-            loss = frame_l1_loss(output[0], IT)   # single L1, no sequence loss
+            output = forward_model(model, I0, I1, t, roi, args.amp)
+            loss = loss_fn(output[0], IT)         # no sequence loss
 
             # A non-finite loss poisons every weight on backward, after which
             # training keeps reporting "success" while every checkpoint written
@@ -476,6 +510,7 @@ def main():
             (loss / args.accum_steps).backward()
             micro += 1
             if micro == args.accum_steps:
+                torch.nn.utils.clip_grad_norm_(trainable, GRAD_CLIP)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 micro = 0
@@ -488,6 +523,7 @@ def main():
         # A final partial accumulation group would otherwise carry its
         # gradient into the next epoch; step it out here.
         if micro:
+            torch.nn.utils.clip_grad_norm_(trainable, GRAD_CLIP)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             micro = 0
@@ -497,9 +533,11 @@ def main():
         line = (f"Epoch {epoch} Loss: {total_loss / max(n_batches, 1):.6f} "
                 f"Time: {mins:.2f} min")
 
+        val_psnr = None
         if valloader is not None:
             val_l1, val_psnr = evaluate(model, valloader, device, args)
             line += f" | val_L1: {val_l1:.6f} val_PSNR: {val_psnr:.3f} dB"
+            best = max(best, val_psnr)
 
         print(line)
         with open(args.log_file, 'a') as f:
@@ -508,13 +546,18 @@ def main():
         # Per-epoch, after the epoch — MultiStepLR counts epochs, not steps.
         scheduler.step()
 
-        atomic_save({
-            'state_dict': core.state_dict(),   # all 4 submodules, one file
+        state = {
+            'state_dict': core.state_dict(),   # every submodule, one file
             'optimizer': optimizer.state_dict(),
             'scheduler': scheduler.state_dict(),
             'epoch': epoch,
+            'best': best,
             'args': vars(args),
-        }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"), critical=False)
+        }
+        atomic_save(state, os.path.join(args.checkpoint_dir, f"{epoch}.pth"), critical=False)
+        if val_psnr is not None and val_psnr == best:
+            atomic_save(state, os.path.join(args.checkpoint_dir, 'best.pth'), critical=False)
+            print(f"  new best (epoch {epoch}) -> best.pth")
         prune_checkpoints(args.checkpoint_dir, args.keep_last)
 
     if device == 'cuda':
@@ -541,7 +584,7 @@ def evaluate(model, loader, device, args):
         I1 = batch['I1'].to(device)
         roi = None if args.no_roi else batch['roi'].to(device)
         t = batch['t'].view(-1, 1, 1, 1).float().to(device)
-        output = forward_model(model, I0, I1, t, roi)
+        output = forward_model(model, I0, I1, t, roi, args.amp)
         l1_total += frame_l1_loss(output[0], IT).item()
         psnr_total += psnr(output[0], IT)
         n += 1

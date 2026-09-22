@@ -27,6 +27,15 @@ every optimizer step.
 **``t`` is fixed at 0.5.** ATD-12K triplets have a true middle frame, so unlike
 Part 2 there is nothing to vary.
 
+**Hard clips are oversampled.** The Chamfer gap to AnimeInterp was 4.9x on hard
+clips against 1.6x on easy ones. The third of clips with the largest frame
+difference is drawn ``--hard_weight`` times as often (default 2). Frame
+difference is a cheap stand-in for motion; the scores are cached per dataset.
+
+**Loss is L1 + 0.1 x LPIPS(vgg)** by default (``--lpips_weight 0`` for L1 only).
+The best epoch by validation LPIPS is kept as ``best.pth``. The validation set
+must not be derived from the test set.
+
 **Augmentation has to move the flow with the images.** The crop region is shared
 exactly; a horizontal flip mirrors the flow field *and* negates its horizontal
 component; a sequence reversal swaps ``F12i`` and ``F21i``. Getting any of these
@@ -64,14 +73,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
-from train.losses import frame_l1_loss, psnr                     # noqa: E402
+from train.losses import build_frame_loss, frame_l1_loss, psnr  # noqa: E402
 from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
                               export_final, extract_state,
                               load_newest_valid, numbered_checkpoints,
@@ -171,6 +180,20 @@ class AniTripletWithSGMFlow(Dataset):
     def __len__(self):
         return len(self.samples)
 
+    def motion_scores(self, cache_path):
+        """Mean absolute difference between the first and last frame, per clip,
+        at 1/8 scale. Cached, since reading 10k frame pairs takes minutes."""
+        if os.path.exists(cache_path):
+            scores = np.load(cache_path)
+            if len(scores) == len(self.samples):
+                return scores
+        scores = np.empty(len(self.samples), np.float32)
+        for i, (frames, _) in enumerate(self.samples):
+            a, b = (cv2.imread(frames[j], cv2.IMREAD_REDUCED_GRAYSCALE_8) for j in (0, 2))
+            scores[i] = np.abs(a.astype(np.float32) - b.astype(np.float32)).mean()
+        np.save(cache_path, scores)
+        return scores
+
     @staticmethod
     def _read_rgb(path):
         img = cv2.imread(path, cv2.IMREAD_COLOR)
@@ -251,21 +274,15 @@ def build_model(args, device):
             "See train/qvi_960.py's docstring for the module tree expected."
         ) from exc
 
-    kw = dict(synth_levels=(0, 1, 2), use_upsample_tail=False) if args.full_res_synth else {}
-    model = ROIDAI(path=None, **kw).to(device)
+    model = ROIDAI(path=None).to(device)
 
     if args.part2_ckpt:
         ckpt = torch.load(args.part2_ckpt, map_location=device, weights_only=False)
         state = extract_state(ckpt)
         describe_loaded(args.part2_ckpt, ckpt)
-        # strict=True: Part 2's output holds all four submodules, so any
-        # mismatch here means the wrong checkpoint, not an expected gap. The one
-        # exception is --full_res_synth, which removes the upsample tail, so the
-        # tail's tensors in the checkpoint have nowhere to go.
-        result = model.load_state_dict(state, strict=not args.full_res_synth)
-        if args.full_res_synth:
-            print(f"  --full_res_synth: {len(result.missing_keys)} missing, "
-                  f"{len(result.unexpected_keys)} unexpected keys (the upsample tail)")
+        # strict=True: Part 2's output holds every submodule, so any mismatch
+        # here means the wrong checkpoint, not an expected gap.
+        model.load_state_dict(state, strict=True)
         print(f"  loaded {args.part2_ckpt}")
     else:
         print("  WARNING: --part2_ckpt not given; fine-tuning from random "
@@ -283,39 +300,16 @@ def build_model(args, device):
     return model, params
 
 
-def build_loss(args, device):
-    """L1, optionally plus a weighted LPIPS term.
-
-    LPIPS wants RGB in [-1, 1]; Parts 2-3 hand the model images with the dataset
-    mean subtracted and std=1, so the mean goes back on before rescaling.
-    """
-    if args.lpips_weight <= 0:
-        return frame_l1_loss
-    import lpips as lpips_lib
-    net = lpips_lib.LPIPS(net=args.lpips_net).to(device)
-    for p in net.parameters():
-        p.requires_grad = False
-    net.eval()
-    mean = torch.tensor(MEAN, device=device).view(1, 3, 1, 1)
-
-    def to_lpips(x):
-        return ((x + mean).clamp(0, 1) * 2) - 1
-
-    def loss_fn(output, gt):
-        return (frame_l1_loss(output, gt)
-                + args.lpips_weight * net(to_lpips(output), to_lpips(gt)).mean())
-
-    print(f"  loss: L1 + {args.lpips_weight} x LPIPS({args.lpips_net})")
-    return loss_fn
-
-
-def forward_model(model, I0, I1, F12i, F21i, t, roi):
+def forward_model(model, I0, I1, F12i, F21i, t, roi, amp=False):
     """One forward pass, with the SGM flow as ``flow_init``.
 
     The ROI map is computed in the dataloader and passed in, matching inference
     and Parts 1-2 — see ``train/qvi_960.py:forward_model`` for the reasoning.
+    ``amp`` runs it under bfloat16 autocast; the output comes back float32.
     """
-    return model(I0, I1, F12i, F21i, t, roi_texture_map=roi)
+    with torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
+        out = model(I0, I1, F12i, F21i, t, roi_texture_map=roi)
+    return (out[0].float(),) + tuple(out[1:])
 
 
 # ---------------------------------------------------------------------------
@@ -353,17 +347,18 @@ def main():
 
     ap.add_argument('--num_workers', type=int, default=8)
     ap.add_argument('--no_roi', action='store_true', help='ablation')
-    ap.add_argument('--lpips_weight', type=float, default=0.0,
+    ap.add_argument('--lpips_weight', type=float, default=0.1,
                     help='weight on an LPIPS term added to the L1 loss (0 = pixel loss only, '
-                         'the spec configuration). 0.1 is the usual starting point; expect PSNR '
-                         'to drop slightly while LPIPS and line fidelity improve.')
+                         'the original spec configuration).')
     ap.add_argument('--lpips_net', default='vgg', choices=['vgg', 'alex'],
                     help='backbone for the LPIPS term. Score with the OTHER one, or a model '
                          'trained against a network flatters itself when measured by it.')
-    ap.add_argument('--full_res_synth', action='store_true',
-                    help="GridNet consumes p1/p2/p3 with no upsample tail, i.e. baseline "
-                         "AnimeInterp's full-resolution top row. ~1.6x peak memory, so lower "
-                         "--batch_size and raise --accum_steps to keep the effective batch.")
+    ap.add_argument('--hard_weight', type=float, default=2.0,
+                    help='sampling weight of the third of clips with the most frame '
+                         'difference (1 = uniform sampling)')
+    ap.add_argument('--amp', action='store_true',
+                    help='bfloat16 autocast (needs an Ampere or newer GPU). Softsplat, '
+                         'deformable conv and the loss stay float32.')
     ap.add_argument('--allow_partial_flow', action='store_true',
                     help='train even though some clips lack SGM flow (default: '
                          'refuse, so an unfinished preprocessing run is not '
@@ -386,6 +381,8 @@ def main():
     np.random.seed(args.seed)
     random.seed(args.seed)
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    if args.amp and not (device == 'cuda' and torch.cuda.is_bf16_supported()):
+        raise SystemExit("--amp needs a CUDA GPU with bfloat16 support (Ampere or newer)")
     os.makedirs(args.checkpoint_dir, exist_ok=True)
 
     print("PART 3 / ATD-12K")
@@ -396,7 +393,15 @@ def main():
         args.trainset_root, args.flow_root, resize=tuple(args.resize),
         crop_size=crop, train=True, flow_names=args.flow_names,
         use_roi=not args.no_roi, allow_partial_flow=args.allow_partial_flow)
-    trainloader = DataLoader(trainset, batch_size=args.batch_size, shuffle=True,
+    sampler = None
+    if args.hard_weight != 1:
+        scores = trainset.motion_scores(os.path.join(args.checkpoint_dir, 'motion_scores.npy'))
+        weights = np.where(scores >= np.quantile(scores, 2 / 3), args.hard_weight, 1.0)
+        sampler = WeightedRandomSampler(torch.as_tensor(weights, dtype=torch.double),
+                                        num_samples=len(trainset), replacement=True)
+        print(f"  hardest third by frame difference drawn {args.hard_weight}x as often")
+    trainloader = DataLoader(trainset, batch_size=args.batch_size,
+                             shuffle=sampler is None, sampler=sampler,
                              num_workers=args.num_workers, drop_last=True,
                              pin_memory=(device == 'cuda'),
                              persistent_workers=args.num_workers > 0)
@@ -418,11 +423,12 @@ def main():
     model = nn.DataParallel(model) if torch.cuda.device_count() > 1 else model
     core = model.module if isinstance(model, nn.DataParallel) else model
 
-    loss_fn = build_loss(args, device)
+    loss_fn = build_frame_loss(args.lpips_weight, args.lpips_net, MEAN, device)
     optimizer = optim.Adam(params, lr=args.lr)   # no weight decay, no scheduler
 
     nonfinite = 0
     start_epoch = 0
+    best = float('inf')
     candidates = ([args.resume] if args.resume
                   else ([] if args.no_auto_resume
                         else numbered_checkpoints(args.checkpoint_dir)))
@@ -431,6 +437,7 @@ def main():
         core.load_state_dict(ckpt['state_dict'], strict=True)
         optimizer.load_state_dict(ckpt['optimizer'])
         start_epoch = ckpt['epoch'] + 1
+        best = ckpt.get('best', best)
         print(f"  resumed {resume_path}; continuing from epoch {start_epoch}")
         describe_loaded(resume_path, ckpt)
 
@@ -454,7 +461,7 @@ def main():
             F21i = batch['F21i'].to(device, non_blocking=True)
             roi = None if args.no_roi else batch['roi'].to(device, non_blocking=True)
 
-            output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi)
+            output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi, args.amp)
             loss = loss_fn(output[0], IT)
 
             # A non-finite loss poisons every weight on backward, after which
@@ -507,22 +514,32 @@ def main():
         line = (f"Epoch {epoch} Loss: {total_loss / max(n_batches, 1):.6f} "
                 f"Time: {mins:.2f} min")
 
+        score = None
         if valloader is not None:
             val_l1, val_psnr, val_lpips = evaluate(model, valloader, device, args)
             line += f" | val_L1: {val_l1:.6f} val_PSNR: {val_psnr:.3f} dB"
             if val_lpips is not None:
                 line += f" val_LPIPS: {val_lpips:.3f}"
+            # lower is better: LPIPS when available, else negative PSNR
+            score = val_lpips if val_lpips is not None else -val_psnr
 
         print(line)
         with open(args.log_file, 'a') as f:
             f.write(line + '\n')
 
-        atomic_save({
+        if score is not None and score < best:
+            best = score
+        state = {
             'state_dict': core.state_dict(),
             'optimizer': optimizer.state_dict(),
             'epoch': epoch,
+            'best': best,
             'args': vars(args),
-        }, os.path.join(args.checkpoint_dir, f"{epoch}.pth"), critical=False)
+        }
+        atomic_save(state, os.path.join(args.checkpoint_dir, f"{epoch}.pth"), critical=False)
+        if score is not None and score == best:
+            atomic_save(state, os.path.join(args.checkpoint_dir, 'best.pth'), critical=False)
+            print(f"  new best (epoch {epoch}) -> best.pth")
         prune_checkpoints(args.checkpoint_dir, args.keep_last)
 
     if device == 'cuda':
@@ -576,7 +593,7 @@ def evaluate(model, loader, device, args):
         F12i = batch['F12i'].to(device)
         F21i = batch['F21i'].to(device)
         roi = None if args.no_roi else batch['roi'].to(device)
-        output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi)
+        output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi, args.amp)
         l1_total += frame_l1_loss(output[0], IT).item()
         psnr_total += psnr(output[0], IT)
         if net is not None:

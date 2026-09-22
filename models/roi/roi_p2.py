@@ -1,7 +1,7 @@
 """
 roi_p2.py — ROI Motion Magnitude Map (Stage 10)
 
-Bidirectional displacement magnitude → max select → sigmoid normalization.
+Bidirectional displacement magnitude → max select → fixed-scale sigmoid.
 
 This module is classical numpy/OpenCV only — no torch dependency.
 See roi_p2.md for the full specification and PIPELINE.md Stage 10 for
@@ -63,16 +63,19 @@ def bidirectional_max_select(magnitude_0to1, magnitude_1to0):
 # 4. Sigmoid normalization
 # ---------------------------------------------------------------------------
 
-def normalize_sigmoid(motion_map, eps=1e-6):
-    """(H, W) float32 in, (H, W) float32 in (0,1) out. Z-score then sigmoid."""
-    # TODO(tunable): using z-score normalization for consistency with roi_p1.py's texture map.
-    # Revisit this — motion magnitude (unlike Gabor energy) has real physical meaning (pixels of
-    # displacement), so a fixed scale/bias (e.g. normalize by a max-displacement constant tied to
-    # frame resolution) may be more appropriate than per-frame-pair z-scoring. Flagged for a
-    # later decision once real motion-map output has been visually/quantitatively evaluated.
-    mean = motion_map.mean()
-    std = motion_map.std() + eps
-    z = (motion_map - mean) / std
+# Fixed motion scale, in pixels. Per-sample z-scoring standardised over a
+# 352-384 px training crop but over the whole frame at test, so the map's
+# distribution differed between the two. Constants measured on ATD-12K
+# validation SGM flow at 960x540: static background is 0 px, the median clip's
+# mean is ~4 px and its std ~13 px. Static pixels land at sigmoid(-0.5) = 0.38,
+# close to where the z-score put them (~0.42).
+MOTION_CENTER = 4.0
+MOTION_SCALE = 8.0
+
+
+def normalize_sigmoid(motion_map):
+    """(H, W) float32 in, (H, W) float32 in (0,1) out. Fixed-scale sigmoid."""
+    z = (motion_map - MOTION_CENTER) / MOTION_SCALE
     return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
 
 
@@ -97,23 +100,14 @@ def get_roi_motion_map(flow_0to1, flow_1to0):
 # 5b. Batched, differentiable torch entrypoint (training/inference path)
 # ---------------------------------------------------------------------------
 
-def get_roi_motion_map_torch(flow_0to1, flow_1to0, eps=1e-6):
+def get_roi_motion_map_torch(flow_0to1, flow_1to0):
     """Torch equivalent of `get_roi_motion_map`, batched and differentiable.
 
     The numpy version above is single-sample and breaks the autograd graph, so
     `models/ROIDAI.py` cannot call it inside `forward` — it would force a
     GPU->CPU->GPU round trip per batch and reject batch > 1. This mirrors the
-    same three steps (magnitude -> bidirectional max -> z-score sigmoid) on
-    `(N, 2, H, W)` tensors, keeping the graph intact so Part 3 can backprop
-    from the ROI map into the flow that produced it.
-
-    Two details that must match the numpy version exactly or the two paths
-    drift apart:
-
-    - z-scoring is **per sample**, not across the batch, matching the numpy
-      version's per-frame-pair statistics.
-    - `unbiased=False` — numpy's `.std()` is population std (ddof=0) while
-      torch defaults to the sample std (ddof=1).
+    same three steps (magnitude -> bidirectional max -> fixed-scale sigmoid) on
+    `(N, 2, H, W)` tensors, keeping the graph intact.
 
     Returns `(N, 1, H, W)` float32 in (0, 1).
     """
@@ -121,9 +115,7 @@ def get_roi_motion_map_torch(flow_0to1, flow_1to0, eps=1e-6):
         torch.linalg.vector_norm(flow_0to1, dim=1, keepdim=True),
         torch.linalg.vector_norm(flow_1to0, dim=1, keepdim=True),
     )
-    mean = mag.mean(dim=(1, 2, 3), keepdim=True)
-    std = mag.std(dim=(1, 2, 3), keepdim=True, unbiased=False) + eps
-    return torch.sigmoid((mag - mean) / std)
+    return torch.sigmoid((mag - MOTION_CENTER) / MOTION_SCALE)
 
 
 # ---------------------------------------------------------------------------

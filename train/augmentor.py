@@ -426,8 +426,11 @@ class TripletAugmentor:
             src_h, src_w = frames[0].shape[:2]
             dst_w, dst_h = self.resize
             if (src_w, src_h) != (dst_w, dst_h):
-                frames = [cv2.resize(f, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
-                        for f in frames]
+                # Area when shrinking: bilinear at 3x reduction skips pixels and
+                # aliases thin line art.
+                interp = cv2.INTER_AREA if dst_w < src_w else cv2.INTER_LINEAR
+                frames = [cv2.resize(f, (dst_w, dst_h), interpolation=interp)
+                          for f in frames]
                 fx, fy = dst_w / float(src_w), dst_h / float(src_h)
                 # Precomputed SGM flow is already at the target resolution — only
                 # rescale it if its own shape doesn't already match (H, W), so an

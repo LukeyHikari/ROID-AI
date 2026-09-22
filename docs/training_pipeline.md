@@ -25,11 +25,11 @@ AnimeInterp(nn.Module)
 │                                     #   (once, pre-loop), and a separate per-iteration
 │                                     #   sigmoid gate scaling every ConvGRU flow delta
 │                                     #   (all T refinement steps) -- see FPN_RFR_INTEGRATION.md
-├── feat_ext: FPN(256, levels=(1,2,3,4))  # SEPARATE FPN head for warping -- own weights,
+├── feat_ext: FPN(256, levels=(1,2,3))  # SEPARATE FPN head for warping -- own weights,
 │                                     #   NOT shared with flownet.fpn. Random init;
 │                                     #   TRAINED in Part 2 while flownet is frozen.
 │                                     #   Just an FPN instance -- no wrapper class.
-│                                     #   Emits p1-p4 for Stage 13 splatting.
+│                                     #   Emits p1-p3 for Stage 13 splatting.
 │                                     #   Shares only the FROZEN VGG-19 backbone:
 │                                     #     v = flownet.vgg_features(frame)   # 1 pass
 │                                     #     flownet.fpn(v) -> p4    (flow)
@@ -40,10 +40,28 @@ AnimeInterp(nn.Module)
 │                                     #   Pass flownet.fpn's output into
 │                                     #   flownet.forward via pyramid1/pyramid2 so the
 │                                     #   flow head is not recomputed either.
+├── ai_feat: AnimeInterp FeatureExtractor  # `[REFINED]` option 3: 32/64/96ch at full,
+│                                     #   1/2, 1/4 res; warm-started from AnimeInterp
+├── fpn_proj: 3 x Conv2d(256, 32/64/96, 1)  # zero-init; warped FPN p1-p3 added to the
+│                                     #   warped ai_feat levels, per direction
 ├── fwarp: ForwardWarp('summation')  # softsplat-based forward warping
-└── synnet: GridNet(6, 512, 512, 512, 3)  # synthesis -- 512 = concat(warp_0to1,
-                                      #   warp_1to0) at 256ch each, per p2/p3/p4 level
+├── synnet: GridNet(8, 64, 128, 192, 3)  # AnimeInterp's full/half/quarter grid, DCNv2;
+│                                     #   8 = warped RGB pair + 2 hole masks;
+│                                     #   warm-started from AnimeInterp
+├── fpn_to_rgb, blend, blend_gate    # Stage 15 Laplacian blend, starts ~all GridNet
 ```
+
+`[REFINED]` Synthesis rewrite (option 3). Measured before the change: the old synthesis
+(FPN p2-p4 into a half-resolution GridNet with an upsample tail) scored 28.68 dB / LPIPS 12.61
+on 40 validation clips, while AnimeInterp's synthesis on our flow scored 29.67 / 8.26 with no
+training. The model now starts from exactly that, and the FPN features enter through
+zero-initialised projections so training decides what they add. Everything new starts
+neutral: GridNet's ROI mask scaling (gated off, floor 0.2, never on the output block), hole-mask
+channels (zero weight), blend weight (~0.998 GridNet). The ROI map is moved to time `t` before
+GridNet and the blend use it, and the motion map uses a fixed pixel scale (`roi_p2.py`) rather
+than per-crop z-scoring. The synthesis path works in [0, 1] RGB (ai_feat in [-1, 1]),
+AnimeInterp's convention; the model's input and output stay in the normalized space below.
+Checkpoints from before this change do not load into the new model.
 
 SGM: no learnable parameters at any stage. Not a persistent trained module. Only produces
 precomputed flow files consumed in Part 3.
@@ -189,11 +207,16 @@ for epoch in range(200):
 | Epochs | 200 |
 | LR | 1e-4, MultiStepLR decay x0.1 at epochs 100, 150 |
 | Batch size | 4 (reference script value; adjust to actual GPU capacity) |
-| Resize | 360x640 |
+| Resize | 360x640, area interpolation (the first run passed 640x400, an 11% vertical stretch) |
 | Crop | 352x352 |
 | Augmentation | flip + triplet(sequence) reversal |
 | Normalization | mean=[0.429, 0.431, 0.397], std=[1, 1, 1] |
 | Optimizer | Adam, no weight decay |
+| Warm start | `[REFINED]` ai_feat + synnet from `anime_interp_full.ckpt` (`--animeinterp_ckpt`) |
+| Loss | `[REFINED]` L1 + 0.1 x LPIPS(vgg) (`--lpips_weight`) |
+| Grad clipping | `[REFINED]` total norm 1.0 |
+| Best checkpoint | `[REFINED]` `best.pth` by validation PSNR (validation must not come from the test set) |
+| Mixed precision | optional `--amp` (bfloat16; softsplat, DCN, blend and loss stay float32) |
 
 Dataset extraction `[CLARIFIED against the actual data]`: standard `(I0, I_t, I1, t)` triplets
 with variable `t`. Do NOT implement QVI's original 4-input/7-target quadratic scheme -- this
@@ -270,7 +293,10 @@ transform, not just repositioning of pixels).
 | Normalization | mean=[0.429, 0.431, 0.397], std=[1,1,1] | carried from Part 2, NOT reset to identity |
 | Optimizer | Adam, no weight decay | |
 | Grad clipping | total norm 1.0 | `[REFINED]`, added after the first run diverged |
-| Loss | single L1 on final output | `F.l1_loss(output[0], IT)` |
+| Loss | L1 + 0.1 x LPIPS(vgg) | `[REFINED]`, `--lpips_weight 0` for the original L1 only |
+| Sampling | hardest third by frame difference drawn 2x | `[REFINED]`, `--hard_weight` |
+| Best checkpoint | `best.pth` by validation LPIPS | `[REFINED]` |
+| Mixed precision | optional `--amp` | bfloat16 |
 | Augmentation | flip + triplet order reversal | applied to images AND sgm flow consistently |
 
 Loop: epoch-based, same shape as Part 2 but with `flow_init` populated and `t` fixed.

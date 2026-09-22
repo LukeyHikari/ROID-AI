@@ -91,6 +91,34 @@ def frame_l1_loss(output, gt):
     return F.l1_loss(output, gt)
 
 
+def build_frame_loss(lpips_weight, lpips_net, mean, device):
+    """Parts 2-3 loss: L1, plus ``lpips_weight`` x LPIPS when it is above 0.
+
+    LPIPS wants RGB in [-1, 1]; Parts 2-3 hand the model images with ``mean``
+    subtracted and std=1, so the mean goes back on before rescaling. The LPIPS
+    term runs in float32 even under autocast.
+    """
+    if lpips_weight <= 0:
+        print("  loss: L1")
+        return frame_l1_loss
+    import lpips as lpips_lib
+    net = lpips_lib.LPIPS(net=lpips_net, verbose=False).to(device).eval()
+    for p in net.parameters():
+        p.requires_grad = False
+    m = torch.tensor(mean, device=device).view(1, 3, 1, 1)
+
+    def to_lpips(x):
+        return ((x.float() + m).clamp(0, 1) * 2) - 1
+
+    def loss_fn(output, gt):
+        with torch.autocast('cuda', enabled=False):
+            return (frame_l1_loss(output.float(), gt)
+                    + lpips_weight * net(to_lpips(output), to_lpips(gt)).mean())
+
+    print(f"  loss: L1 + {lpips_weight} x LPIPS({lpips_net})")
+    return loss_fn
+
+
 def psnr(output, gt, data_range=1.0):
     """PSNR in dB, averaged over the batch.
 

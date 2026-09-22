@@ -214,8 +214,8 @@ def test_fpn_to_rgb_is_1x1_conv():
     )
 
 
-def test_boundary_artifact_documented():
-    """mask=1 should NOT exactly recover image_a at borders (known artifact)."""
+def test_no_boundary_artifact():
+    """mask=1 recovers image_a everywhere, borders included (replicate padding)."""
     import torch
     from models.synthesis.laplacian import laplacian_blend
 
@@ -226,12 +226,8 @@ def test_boundary_artifact_documented():
 
     result = laplacian_blend(image_a, image_b, mask, num_levels=5)
 
-    # Full-image diff (including borders) should be non-zero
     full_diff = (image_a - result).abs().max().item()
-    assert full_diff > 0.01, (
-        "Expected non-zero border artifact with mask=1 and zero-padding, "
-        f"but full-image max_diff is only {full_diff:.6f}"
-    )
+    assert full_diff < 1e-4, f"border artifact: full-image max_diff {full_diff:.6f}"
 
 
 if __name__ == "__main__":

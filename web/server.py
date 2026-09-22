@@ -41,7 +41,7 @@ CORS(app)
 CHECKPOINT = os.path.join(PROJECT_ROOT, 'checkpoints', 'ATD12K', 'roidai_final.pth')
 
 # train/atd_12k.py normalises with these; the model undoes it internally
-# (ROIDAI._to_255). ToTensor alone left every pixel offset by +MEAN.
+# (ROIDAI.forward). ToTensor alone left every pixel offset by +MEAN.
 MEAN = [0.429, 0.431, 0.397]
 STD = [1.0, 1.0, 1.0]
 trans = TF.Compose([TF.ToTensor(), TF.Normalize(MEAN, STD)])

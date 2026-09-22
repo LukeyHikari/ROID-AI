@@ -6,15 +6,12 @@ Run with: python -m pytest tests/models/synthesis/test_gridnet.py -v
 (once torch + torchvision are installed).
 
 These tests validate:
-  - GridNet constructs with the expected FPN-pipeline channel widths
-    (6 for warped RGB pair, 512 for each concatenated FPN warp level)
-  - forward() accepts the renamed arguments (rgb_warps, warp_p2, etc.)
-  - Output shape is (B, 3, H_full, W_full) at full input resolution
-    (not p2's resolution) thanks to the DCNv2 upsample tail
-  - The upsample tail is a learnable UpsampleBlockDCN, not a plain resize
-  - DeformConv2dModulated produces correct offset/mask channel counts
-  - ROI map threading works (mask modulation, not crash) when passed
-  - ROI map is optional (None accepted without error)
+  - GridNet constructs at the option 3 widths (8 = warped RGB pair + 2 hole
+    masks; 64/128/192 = both directions of the 32/64/96 feature levels)
+  - Output shape is (B, 3, H, W) with rows at full, 1/2 and 1/4 resolution
+  - There is no upsample tail
+  - DeformConv2dModulated starts as a plain conv and its ROI scaling is floored
+  - ROI map threading works when passed, and is optional
 """
 
 import sys
@@ -27,172 +24,79 @@ if PROJECT_ROOT not in sys.path:
 
 
 def _make_gridnet():
-    """Construct a GridNet with the confirmed FPN-pipeline channel widths."""
+    """Construct a GridNet at the option 3 widths."""
     from models.synthesis.gridnet import GridNet
 
-    return GridNet(
-        in_channels=6,       # warped RGB pair: 3 + 3
-        in_channels1=512,    # concat(warp_0to1[p2], warp_1to0[p2]): 256 + 256
-        in_channels2=512,    # concat(warp_0to1[p3], warp_1to0[p3]): 256 + 256
-        in_channels3=512,    # concat(warp_0to1[p4], warp_1to0[p4]): 256 + 256
-        out_channels=3,      # RGB output
-    )
+    return GridNet(in_channels=8, in_channels1=64, in_channels2=128,
+                   in_channels3=192, out_channels=3)
 
 
-def test_gridnet_construction():
-    """GridNet should construct without error with FPN-pipeline channel widths."""
+def _inputs(H, W, B=1):
+    import torch
+
+    return (torch.randn(B, 8, H, W), torch.randn(B, 64, H, W),
+            torch.randn(B, 128, (H + 1) // 2, (W + 1) // 2),
+            torch.randn(B, 192, (H + 3) // 4, (W + 3) // 4))
+
+
+def test_gridnet_has_no_upsample_tail():
     net = _make_gridnet()
-    # Spot-check that the head blocks accepted the channel widths
-    assert net.residual_model_head is not None
-    assert net.residual_model_head1 is not None
-    assert net.residual_model_head2 is not None
-    assert net.residual_model_head3 is not None
-
-
-def test_gridnet_has_upsample_tail():
-    """GridNet should have a learnable UpsampleBlockDCN tail (not just bilinear)."""
-    from models.synthesis.gridnet import UpsampleBlockDCN
-
-    net = _make_gridnet()
-    assert hasattr(net, "upsample_tail"), "GridNet missing upsample_tail attribute"
-    assert isinstance(net.upsample_tail, UpsampleBlockDCN), (
-        f"upsample_tail should be UpsampleBlockDCN, got {type(net.upsample_tail)}"
-    )
+    assert not hasattr(net, "upsample_tail")
 
 
 def test_gridnet_forward_output_shape():
-    """forward() should produce (B, 3, H_full, W_full) at full input resolution."""
     import torch
 
-    net = _make_gridnet()
-    net.eval()
-
-    B = 1
-    # Simulate p2 = 1/2 input res: if input is 64x64, p2 is 32x32
-    H_full, W_full = 64, 64
-    H_p2, W_p2 = 32, 32
-    H_p3, W_p3 = 16, 16
-    H_p4, W_p4 = 8, 8
-
-    rgb_warps = torch.randn(B, 6, H_p2, W_p2)
-    warp_p2 = torch.randn(B, 512, H_p2, W_p2)
-    warp_p3 = torch.randn(B, 512, H_p3, W_p3)
-    warp_p4 = torch.randn(B, 512, H_p4, W_p4)
-
+    net = _make_gridnet().eval()
     with torch.no_grad():
-        out = net(rgb_warps, warp_p2, warp_p3, warp_p4, target_size=(H_full, W_full))
-
-    assert out.shape == (B, 3, H_full, W_full), (
-        f"Expected (1, 3, {H_full}, {W_full}), got {out.shape}"
-    )
-
-
-def test_gridnet_forward_without_target_size():
-    """forward() without target_size should still work (2x upsample from p2 res)."""
-    import torch
-
-    net = _make_gridnet()
-    net.eval()
-
-    B = 1
-    H_p2, W_p2 = 32, 32
-    H_p3, W_p3 = 16, 16
-    H_p4, W_p4 = 8, 8
-
-    rgb_warps = torch.randn(B, 6, H_p2, W_p2)
-    warp_p2 = torch.randn(B, 512, H_p2, W_p2)
-    warp_p3 = torch.randn(B, 512, H_p3, W_p3)
-    warp_p4 = torch.randn(B, 512, H_p4, W_p4)
-
-    with torch.no_grad():
-        out = net(rgb_warps, warp_p2, warp_p3, warp_p4)
-
-    # Without target_size, upsample_tail does 2x: 32 -> 64
-    assert out.shape == (B, 3, H_p2 * 2, W_p2 * 2), (
-        f"Expected (1, 3, 64, 64), got {out.shape}"
-    )
+        out = net(*_inputs(64, 64), target_size=(64, 64))
+    assert out.shape == (1, 3, 64, 64)
 
 
 def test_gridnet_forward_with_roi_map():
-    """forward() should accept fused_roi_map and thread it through DCNv2 masks."""
     import torch
 
-    net = _make_gridnet()
-    net.eval()
-
-    B = 1
-    H_full, W_full = 64, 64
-    H_p2, W_p2 = 32, 32
-    H_p3, W_p3 = 16, 16
-    H_p4, W_p4 = 8, 8
-
-    rgb_warps = torch.randn(B, 6, H_p2, W_p2)
-    warp_p2 = torch.randn(B, 512, H_p2, W_p2)
-    warp_p3 = torch.randn(B, 512, H_p3, W_p3)
-    warp_p4 = torch.randn(B, 512, H_p4, W_p4)
-    roi_map = torch.rand(B, 1, H_full, W_full)  # at full resolution
-
+    net = _make_gridnet().eval()
     with torch.no_grad():
-        out = net(
-            rgb_warps, warp_p2, warp_p3, warp_p4,
-            fused_roi_map=roi_map,
-            target_size=(H_full, W_full),
-        )
-
-    assert out.shape == (B, 3, H_full, W_full), (
-        f"Expected (1, 3, {H_full}, {W_full}), got {out.shape}"
-    )
+        out = net(*_inputs(64, 64), fused_roi_map=torch.rand(1, 1, 64, 64),
+                  target_size=(64, 64))
+    assert out.shape == (1, 3, 64, 64)
 
 
 def test_gridnet_forward_without_roi_map():
-    """forward() with fused_roi_map=None should work (ROI map is optional)."""
     import torch
 
-    net = _make_gridnet()
-    net.eval()
-
-    B = 1
-    H_p2, W_p2 = 32, 32
-    H_p3, W_p3 = 16, 16
-    H_p4, W_p4 = 8, 8
-
-    rgb_warps = torch.randn(B, 6, H_p2, W_p2)
-    warp_p2 = torch.randn(B, 512, H_p2, W_p2)
-    warp_p3 = torch.randn(B, 512, H_p3, W_p3)
-    warp_p4 = torch.randn(B, 512, H_p4, W_p4)
-
+    net = _make_gridnet().eval()
     with torch.no_grad():
-        out = net(rgb_warps, warp_p2, warp_p3, warp_p4, fused_roi_map=None)
-
-    assert out.shape[0] == B
-    assert out.shape[1] == 3
+        out = net(*_inputs(32, 32), fused_roi_map=None)
+    assert out.shape == (1, 3, 32, 32)
 
 
 def test_gridnet_odd_input_dimensions():
-    """forward() with odd input dimensions should handle the bilinear correction."""
     import torch
 
-    net = _make_gridnet()
-    net.eval()
-
-    B = 1
-    # Odd full resolution: 65x65 -> p2 would be ~33x33
-    H_full, W_full = 65, 65
-    H_p2, W_p2 = 33, 33
-    H_p3, W_p3 = 17, 17
-    H_p4, W_p4 = 9, 9
-
-    rgb_warps = torch.randn(B, 6, H_p2, W_p2)
-    warp_p2 = torch.randn(B, 512, H_p2, W_p2)
-    warp_p3 = torch.randn(B, 512, H_p3, W_p3)
-    warp_p4 = torch.randn(B, 512, H_p4, W_p4)
-
+    net = _make_gridnet().eval()
     with torch.no_grad():
-        out = net(rgb_warps, warp_p2, warp_p3, warp_p4, target_size=(H_full, W_full))
+        out = net(*_inputs(65, 65), target_size=(65, 65))
+    assert out.shape == (1, 3, 65, 65)
 
-    assert out.shape == (B, 3, H_full, W_full), (
-        f"Expected (1, 3, {H_full}, {W_full}), got {out.shape}"
-    )
+
+def test_gridnet_roi_scaling_starts_off_and_is_floored():
+    """At init the ROI map barely matters; fully on, it can't drop below the floor."""
+    import torch
+
+    net = _make_gridnet().eval()
+    x = _inputs(32, 32)
+    zero_roi = torch.zeros(1, 1, 32, 32)
+    with torch.no_grad():
+        plain = net(*x)
+        at_init = net(*x, fused_roi_map=zero_roi)
+        assert (plain - at_init).abs().max() < 0.05 * plain.abs().max()
+        for p in net.parameters():
+            if p.dim() == 0:            # roi_gate
+                p.fill_(20.0)
+        on = net(*x, fused_roi_map=zero_roi)
+    assert torch.isfinite(on).all() and on.abs().max() > 0
 
 
 def test_deform_conv2d_modulated_channels():
@@ -211,17 +115,15 @@ def test_deform_conv2d_modulated_channels():
 
 
 def test_deform_conv2d_modulated_zero_init():
-    """DeformConv2dModulated's offset/mask predictor should be zero-initialized."""
+    """DeformConv2dModulated starts as a plain conv: zero offsets, mask ~1."""
     import torch
     from models.synthesis.gridnet import DeformConv2dModulated
 
     dcn = DeformConv2dModulated(in_channels=32, out_channels=64)
-    assert torch.all(dcn.offset_mask_predictor.weight == 0), (
-        "offset_mask_predictor weight should be zero-initialized"
-    )
-    assert torch.all(dcn.offset_mask_predictor.bias == 0), (
-        "offset_mask_predictor bias should be zero-initialized"
-    )
+    assert torch.all(dcn.offset_mask_predictor.weight == 0)
+    bias = dcn.offset_mask_predictor.bias
+    assert torch.all(bias[0::3] == 0) and torch.all(bias[1::3] == 0), "offsets start at 0"
+    assert torch.all(bias[2::3] == 6.0), "mask starts at sigmoid(6) ~ 0.998"
 
 
 def test_deform_conv2d_modulated_roi_scaling():

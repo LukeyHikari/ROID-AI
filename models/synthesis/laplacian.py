@@ -5,9 +5,8 @@ the classical Burt & Adelson construction (reduce / expand / Gaussian pyramid
 / Laplacian pyramid / combine / collapse) in PyTorch -- batched, differentiable,
 device-follows-input.
 
-Known boundary artifact: `_depthwise_blur` zero-pads, so mask=1.0 does not
-exactly recover `image_a` at borders (~30px edge region at 5 levels). See
-`tests/models/synthesis/test_laplacian_blend.py` for measured bounds.
+`_depthwise_blur` replicate-pads. It used to zero-pad, so mask=1.0 did not
+recover `image_a` at the borders (~30px edge region at 5 levels).
 
 Blend counterpart (RESOLVED): FPN p1 (full res, 256ch) is projected to RGB
 via `FPNToRGB` (1x1 conv, 256->3ch). `fused_roi_map` serves as blend mask:
@@ -37,8 +36,11 @@ def _depthwise_blur(x: torch.Tensor, kernel_2d: torch.Tensor) -> torch.Tensor:
     channels = x.shape[1]
     kernel = kernel_2d.to(device=x.device, dtype=x.dtype)
     kernel = kernel.expand(channels, 1, *kernel.shape)  # (C, 1, k, k)
-    padding = kernel.shape[-1] // 2
-    return F.conv2d(x, kernel, padding=padding, groups=channels)
+    p = kernel.shape[-1] // 2
+    # Replicate, not zero, padding: zeros pulled the mask's Gaussian pyramid
+    # down at the borders, leaning the blend toward image_b exactly where
+    # out-of-frame motion and holes concentrate.
+    return F.conv2d(F.pad(x, (p, p, p, p), mode='replicate'), kernel, groups=channels)
 
 
 def reduce(x: torch.Tensor, kernel_2d: torch.Tensor) -> torch.Tensor:
@@ -191,6 +193,10 @@ class FPNToRGB(nn.Module):
     def __init__(self, in_channels: int = 256, out_channels: int = 3) -> None:
         super().__init__()
         self.proj = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=True)
+        # Starts as flat mid-grey in [0, 1] RGB, so the little weight the blend
+        # gives it at initialisation adds no noise to the warm-started GridNet.
+        nn.init.zeros_(self.proj.weight)
+        nn.init.constant_(self.proj.bias, 0.5)
 
     def forward(self, fpn_p1: torch.Tensor) -> torch.Tensor:
         """Project FPN p1 features to RGB.

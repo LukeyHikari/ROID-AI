@@ -16,15 +16,19 @@ Two functional changes vs. the original:
    regions" literally; the mask implements the "adjust computation strength"
    half of the same intent. See `DeformConv2dModulated` for the full rationale.
 
-FPN level selection (RESOLVED):
-  Stage 13 produces 5 FPN levels (p1..p5, 256ch each). This module
-  consumes p2, p3, p4 (1/2, 1/4, 1/8 input res) -- a power-of-2
-  progression matching the 3-row grid. Unused levels:
-    - p1 -> reserved for Stage 15 (FPNToRGB blend counterpart)
-    - p5 -> dropped (too small for DCNv2's local sampling)
+Layout (option 3 rewrite): AnimeInterp's own grid -- rows at full, 1/2 and
+1/4 input resolution, head inputs 64/128/192 (both warp directions of the
+32/64/96-channel feature levels) -- so every non-DCN tensor loads straight from
+AnimeInterp's released `synnet` (see `train/warmstart.py`). The warped FPN
+features are added to those inputs in `models/ROIDAI.py`. There is no upsample
+tail: the top row is already full resolution.
 
-  A learnable DCNv2 upsample tail restores the output from p2 resolution
-  (1/2 input) to full input resolution before Stage 15.
+Neutral at initialisation, so the warm start reproduces AnimeInterp's GridNet:
+  - offsets start at 0 and the modulation mask at sigmoid(6) ~ 0.998, i.e. each
+    DCNv2 layer starts as the plain convolution it was loaded from;
+  - the ROI mask scaling starts switched off (`roi_gate`) and has a floor, so
+    it can never zero a region out;
+  - the output block (`residual_model_tail`) never takes the ROI mask scaling.
 """
 
 from __future__ import annotations
@@ -65,16 +69,16 @@ class DeformConv2dModulated(nn.Module):
     less AND work less where nothing is moving". Each is independently
     switchable so an ablation can report which half earns its place.
 
-    Known property (deliberate): `mask = sigmoid(raw) * roi` and `sigmoid <= 1`,
-    so the mask can never exceed `roi` -- a region at roi=0.05 is capped at 5%
-    no matter what training decides. Stage 15's Laplacian blend covers for this,
-    since the same fused ROI map routes those regions to the FPN-direct image
-    anyway. Left as-is rather than adding a floor.
+    The mask scaling is `1 - strength * (1 - roi_floor) * (1 - roi)` with
+    `strength = sigmoid(roi_gate)`. It used to be `mask * roi`, which capped a
+    region at roi=0.05 to 5% of the layer's output whatever training decided,
+    and tied GridNet's brightness to the ROI value (the static-frame test
+    failure). Now the scaling never drops below `roi_floor`, and it starts off
+    (`roi_gate` = -6, strength ~0.0025) so a warm-started layer is unchanged;
+    training turns it up only if it helps.
 
-    Note both modulations are inert at initialization: `offset_mask_predictor`
-    is zero-init, so offsets start at 0 and `offset * roi` is still 0. They take
-    effect once the predictor has trained, which is also when there is any
-    deformation to modulate in the first place.
+    Both modulations are inert at initialization: offsets start at 0, so
+    `offset * roi` is still 0, and the mask scaling starts near 1.
     """
 
     def __init__(
@@ -88,11 +92,14 @@ class DeformConv2dModulated(nn.Module):
         bias: bool = True,
         use_roi_offset: bool = True,
         use_roi_mask: bool = True,
+        roi_floor: float = 0.2,
     ) -> None:
         super().__init__()
         self.kernel_size = kernel_size
         self.use_roi_offset = use_roi_offset
         self.use_roi_mask = use_roi_mask
+        self.roi_floor = roi_floor
+        self.roi_gate = nn.Parameter(torch.tensor(-6.0))
 
         # 2 offset values (dy, dx) + 1 mask value per sampling point
         offset_mask_channels = 3 * kernel_size * kernel_size
@@ -105,9 +112,13 @@ class DeformConv2dModulated(nn.Module):
             dilation=dilation,
             bias=True,
         )
-        # Zero-init: starts as a plain conv (offsets=0, mask=sigmoid(0)=0.5)
+        # Starts as a plain conv: offsets 0, mask sigmoid(6) ~ 0.998. The old
+        # sigmoid(0) = 0.5 halved every layer, so no plain-conv weights could
+        # be loaded into it unchanged.
         nn.init.zeros_(self.offset_mask_predictor.weight)
         nn.init.zeros_(self.offset_mask_predictor.bias)
+        with torch.no_grad():
+            self.offset_mask_predictor.bias[2::3] = 6.0     # (dy, dx, mask) per point
 
         self.deform_conv = DeformConv2d(
             in_channels,
@@ -139,8 +150,9 @@ class DeformConv2dModulated(nn.Module):
             roi_resized = _resize_roi_map(roi_map, mask.shape[-2:])
             if self.use_roi_offset:
                 offset = offset * roi_resized   # where to look
-            if self.use_roi_mask:
-                mask = mask * roi_resized       # how much it counts
+            if self.use_roi_mask:               # how much it counts
+                strength = torch.sigmoid(self.roi_gate) * (1.0 - self.roi_floor)
+                mask = mask * (1.0 - strength * (1.0 - roi_resized))
 
         return self.deform_conv(x, offset, mask)
 
@@ -215,18 +227,20 @@ class UpsampleBlockDCN(nn.Module):
 
 
 class GridNet(nn.Module):
-    """3-row DCNv2 GridNet consuming FPN levels p2, p3, p4.
+    """3-row DCNv2 GridNet at full, 1/2 and 1/4 input resolution.
 
     Args (forward):
-        rgb_warps:  (B, 6, H_p2, W_p2)   concatenated warped RGB pair
-        warp_p2:    (B, 512, H_p2, W_p2)  concat(warp_0to1[p2], warp_1to0[p2])
-        warp_p3:    (B, 512, H_p3, W_p3)  concat(warp_0to1[p3], warp_1to0[p3])
-        warp_p4:    (B, 512, H_p4, W_p4)  concat(warp_0to1[p4], warp_1to0[p4])
-        fused_roi_map: (B, 1, H_full, W_full) optional ROI mask
-        target_size: (H_full, W_full) full input resolution for upsample tail
+        rgb_warps:  (B, in_channels, H, W)      warped RGB pair plus hole masks
+        warp_p2:    (B, in_channels1, H, W)     level-0 warped features, both directions
+        warp_p3:    (B, in_channels2, H/2, W/2) level-1
+        warp_p4:    (B, in_channels3, H/4, W/4) level-2
+        fused_roi_map: (B, 1, H, W) optional ROI mask
+        target_size: (H, W), to resize the output back if a row rounded
+
+    The argument names are kept from the p2/p3/p4 layout for callers.
 
     Returns:
-        (B, out_channels, H_full, W_full) RGB output at full input resolution.
+        (B, out_channels, H, W) RGB output.
     """
 
     def __init__(
@@ -238,7 +252,7 @@ class GridNet(nn.Module):
         out_channels: int,
         use_roi_offset: bool = True,
         use_roi_mask: bool = True,
-        use_upsample_tail: bool = False,
+        roi_floor: float = 0.2,
     ) -> None:
         """
         Ablation switches (both default to the full configuration):
@@ -253,13 +267,8 @@ class GridNet(nn.Module):
         Both False gives ordinary DCNv2 with no ROI guidance, which is the
         baseline arm of the ablation. See `DeformConv2dModulated`.
 
-        use_upsample_tail : bool
-            Only needed when the grid's top row runs BELOW full input
-            resolution. With the p1/p2/p3 level selection the top row is
-            already full-res -- matching baseline AnimeInterp, whose grid runs
-            at full/half/quarter -- so the tail is off. Set True if reverting
-            to p2/p3/p4, where the top row is half-res and the output has to
-            be learned back up.
+        roi_floor : float
+            Lowest value the ROI mask scaling can reach.
         """
         super().__init__()
 
@@ -293,17 +302,18 @@ class GridNet(nn.Module):
         self.upsample_model_05 = UpsampleBlockDCN(64, 32)
         self.upsample_model_15 = UpsampleBlockDCN(96, 64)
 
-        # Learnable upsample tail -- only built when the grid's top row sits
-        # below full input resolution (see use_upsample_tail).
-        self.upsample_tail = (UpsampleBlockDCN(out_channels, out_channels)
-                              if use_upsample_tail else None)
-
         # Set on every DCNv2 layer after construction rather than threaded
         # through all three block classes -- same result, far less plumbing.
         for module in self.modules():
             if isinstance(module, DeformConv2dModulated):
                 module.use_roi_offset = use_roi_offset
                 module.use_roi_mask = use_roi_mask
+                module.roi_floor = roi_floor
+        # The output block writes RGB directly: scaling it by the ROI map ties
+        # output brightness to the map, so it never takes the mask scaling.
+        for module in self.residual_model_tail.modules():
+            if isinstance(module, DeformConv2dModulated):
+                module.use_roi_mask = False
 
     def forward(
         self,
@@ -351,11 +361,7 @@ class GridNet(nn.Module):
         residual_05 = self.residual_model_05(x04, r) + x04
         x05 = upsample_05 + residual_05
 
-        x_tail = self.residual_model_tail(x05, r)
-
-        # --- Upsample tail (only when the top row is below full res) ---
-        x_full = (self.upsample_tail(x_tail, r)
-                  if self.upsample_tail is not None else x_tail)
+        x_full = self.residual_model_tail(x05, r)
         if target_size is not None:
             if tuple(x_full.shape[-2:]) != tuple(target_size):
                 x_full = F.interpolate(

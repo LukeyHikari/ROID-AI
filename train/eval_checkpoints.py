@@ -77,11 +77,7 @@ def main():
           + (f" {'LPIPS all':>10s} {'low':>7s} {'high':>7s}" if lp else ''))
     for path in args.ckpt:
         ckpt = torch.load(path, map_location=device, weights_only=False)
-        # A --full_res_synth checkpoint has no upsample tail, so it needs the
-        # matching architecture; its training args record which it was.
-        full_res = bool((ckpt.get('args') or {}).get('full_res_synth')) if isinstance(ckpt, dict) else False
-        kw = dict(synth_levels=(0, 1, 2), use_upsample_tail=False) if full_res else {}
-        model = ROIDAI(None, **kw).to(device).eval()
+        model = ROIDAI(None).to(device).eval()
         model.load_state_dict(extract_state(ckpt), strict=True)
 
         psnrs, lpipses = [], []
