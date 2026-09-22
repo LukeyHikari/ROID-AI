@@ -209,7 +209,7 @@ def validate(args):
 
             # ── original pixel metrics ────────────────────────────────────
             this_psnr = compare_psnr(estimated, gt)
-            this_ssim = compare_ssim(estimated, gt, channel_axis=-1, gaussian=True, win_size=3, data_range=1.0)
+            this_ssim = compare_ssim(estimated, gt, channel_axis=-1, win_size=7, data_range=2.0)  # matches AnimeInterp's old compare_ssim defaults
             this_ie   = np.mean(np.sqrt(np.sum((estimated*255 - gt*255)**2, axis=2)))
 
             psnrs[i] = this_psnr
@@ -218,7 +218,7 @@ def validate(args):
 
             # ── ROI pixel metrics ─────────────────────────────────────────
             psnr_roi_scores[i] = compare_psnr(estimated_roi, gt_roi)
-            ssim_roi_scores[i] = compare_ssim(estimated_roi, gt_roi, channel_axis=-1, gaussian=True, win_size=3, data_range=1.0)
+            ssim_roi_scores[i] = compare_ssim(estimated_roi, gt_roi, channel_axis=-1, win_size=7, data_range=2.0)  # matches AnimeInterp's old compare_ssim defaults
 
             # ── per-difficulty accumulation ───────────────────────────────
             lvl = diff[level]
