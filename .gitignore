@@ -220,6 +220,8 @@ __marimo__/
 datasets/ATD-12K
 datasets/FlyingChairs
 datasets/QVI-960
+datasets/QVI-960_val
+datasets/qvi960val.zip
 docs/*
 tests/*
 try.py
@@ -227,3 +229,4 @@ web/debug_flows/*
 checkpoints/ATD12K/*
 checkpoints/QVI960/*
 outputs/
+train/make_val_subset.py
