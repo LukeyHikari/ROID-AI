@@ -96,7 +96,7 @@ def main():
         if lp is not None:
             q = np.array(lpipses)
             line += f" {q.mean():10.2f} {q[low].mean():7.2f} {q[high].mean():7.2f}"
-        print(line + ("  (full-res assembly)" if full_res else ''), flush=True)
+        print(line, flush=True)
         del model
         if device == 'cuda':
             torch.cuda.empty_cache()
