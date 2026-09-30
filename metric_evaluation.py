@@ -5,10 +5,28 @@ Adapted from AnimeInterp's evaluation, extended with LPIPS and Chamfer Distance.
 Reports PSNR / SSIM / IE / LPIPS / CD on the whole frame, on the annotated
 motion RoI, and per difficulty level.
 
-    python metric_evaluation.py --ckpt checkpoints/ATD12K/roidai_final.pth
+    python metric_evaluation.py --ckpt checkpoints/ATD12K/best.pth
+
+Checkpoints must come from the option 3 architecture (commit 10b2ddf onward).
+Earlier ones, such as roidai_final_v2.pth, need that older code to load.
+
+Resuming
+--------
+A full 2000-clip pass takes hours on one laptop GPU, so the run is designed to
+be interrupted. Each clip's scores are appended to ``<store_path>/results.csv``
+as soon as they exist; re-running the same command skips every clip already in
+that file and carries on. Ctrl-C costs at most the clip in flight.
+
+The checkpoint's SHA-256 prefix is stored on every row, so resuming into a
+store written by a *different* checkpoint aborts rather than silently blending
+two models' numbers into one table. ``--restart`` throws the CSV away and starts
+over; ``--summary_only`` reprints the statistics from the CSV without loading
+the model at all.
 """
 
 import argparse
+import csv
+import hashlib
 import json
 import os
 import sys
@@ -25,6 +43,12 @@ from skimage.metrics import peak_signal_noise_ratio as compare_psnr, structural_
 from train.atd_12k import AniTripletWithSGMFlow, FIXED_T, MEAN, TRAIN_SIZE
 from train.checkpoint import extract_state
 from models.ROIDAI import ROIDAI
+
+CSV_NAME = 'results.csv'
+CSV_FIELDS = ['clip', 'level', 'ckpt_sha',
+              'psnr', 'ssim', 'ie', 'lpips', 'chamfer',
+              'psnr_roi', 'ssim_roi', 'lpips_roi', 'chamfer_roi', 'time']
+LEVELS = {0: 'easy', 1: 'mid', 2: 'hard'}
 
 
 def batch_dog(img, t=2.0, sigma=1.0, k=1.6, epsilon=0.01, kernel_factor=4, clip=False):
@@ -88,19 +112,50 @@ def fmt_mean_std(arr, fmt='f'):
         return 'mean: {:.4E}  std: {:.4E}'.format(np.mean(arr), np.std(arr))
     return 'mean: {}  std: {}'.format(np.mean(arr), np.std(arr))
 
-def validate(args):
-    # Same loader as training/eval_checkpoints: 960x540, no crop, SGM flow + ROI map.
-    testset = AniTripletWithSGMFlow(
-        args.testset_root, args.flow_root, resize=TRAIN_SIZE, crop_size=None,
-        train=False, flow_names=args.flow_names, allow_partial_flow=True,
-    )
-    n = len(testset) if args.limit is None else min(args.limit, len(testset))
-    print('{} test triplets, evaluating {}'.format(len(testset), n))
-    sys.stdout.flush()
 
+def ckpt_sha(path):
+    """First 12 hex digits of the checkpoint's SHA-256 -- the run's identity."""
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()[:12]
+
+
+def read_done(csv_path, sha):
+    """Load already-scored clips as {clip: row}.
+
+    A kill mid-write leaves a half-written final line; DictReader hands that
+    back with missing values, and it is dropped so the clip is simply redone.
+    """
+    if not os.path.exists(csv_path):
+        return {}
+    done = {}
+    with open(csv_path, newline='') as f:
+        for row in csv.DictReader(f):
+            if any(row.get(k) in (None, '') for k in CSV_FIELDS):
+                continue
+            if row['ckpt_sha'] != sha:
+                raise SystemExit(
+                    "{} was written by checkpoint {}, but this run uses {}.\n"
+                    "Mixing two models' scores into one table would go unnoticed, so "
+                    "point --store_path somewhere else or pass --restart."
+                    .format(csv_path, row['ckpt_sha'], sha))
+            done[row['clip']] = row
+    return done
+
+
+def score_clips(args, testset, clips, todo, sha, writer, handle, done):
+    """Run the model over `todo` indices, appending one CSV row per clip."""
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model  = ROIDAI(None).to(device).eval()
-    model.load_state_dict(extract_state(torch.load(args.ckpt, map_location=device, weights_only=False)), strict=True)
+    state = extract_state(torch.load(args.ckpt, map_location=device, weights_only=False))
+    if 'ai_feat.conv1.weight' not in state:
+        raise SystemExit(
+            "{} predates the option 3 synthesis rewrite (no ai_feat weights), so it "
+            "does not load into the current model. Evaluate it from commit af0e5a2."
+            .format(args.ckpt))
+    model.load_state_dict(state, strict=True)
     mean = torch.tensor(MEAN).view(1, 3, 1, 1).to(device)
 
     lpips_fn = lpips_lib.LPIPS(net='alex').to(device)
@@ -108,43 +163,19 @@ def validate(args):
 
     to_img = TF.ToPILImage()
 
-    # whole-frame
-    psnrs          = np.zeros(n)
-    ssims          = np.zeros(n)
-    ies            = np.zeros(n)
-    lpips_scores   = np.zeros(n)
-    chamfer_scores = np.zeros(n)
-    times          = np.zeros(n)   # seconds of model inference per triplet
-
-    # ROI
-    psnr_roi_scores    = np.zeros(n)
-    ssim_roi_scores    = np.zeros(n)
-    lpips_roi_scores   = np.zeros(n)
-    chamfer_roi_scores = np.zeros(n)
-
-    # per-difficulty (lists so we can compute std too)
-    diff_scores = {
-        'easy': {'psnr': [], 'ssim': [], 'lpips': [], 'chamfer': [], 'time': []},
-        'mid':  {'psnr': [], 'ssim': [], 'lpips': [], 'chamfer': [], 'time': []},
-        'hard': {'psnr': [], 'ssim': [], 'lpips': [], 'chamfer': [], 'time': []},
-    }
-    diff = {0: 'easy', 1: 'mid', 2: 'hard'}
-
-    folders = []
-
     print('Everything prepared. Ready to test...')
     sys.stdout.flush()
 
     with torch.no_grad():
-        for i in range(n):
-            print('Testing {}/{}-th group...'.format(i, n))
+        for done_count, i in enumerate(todo):
+            clip = clips[i]
+            print('Testing {}/{}-th group ({} of {} left)...'.format(
+                i, len(clips), len(todo) - done_count, len(todo)))
             sys.stdout.flush()
 
             # _read_sample, not __getitem__: the latter silently skips to the
             # next clip on a read error, which would misalign clip name and scores.
-            s    = {k: v.unsqueeze(0).to(device) for k, v in testset._read_sample(i).items()}
-            clip = os.path.basename(os.path.dirname(testset.samples[i][0][0]))
-            folders.append(clip)
+            s = {k: v.unsqueeze(0).to(device) for k, v in testset._read_sample(i).items()}
 
             # Synchronize around the forward pass: CUDA runs async, so without it
             # the timer would stop before the GPU finished.
@@ -154,7 +185,7 @@ def validate(args):
             out = model(s['I0'], s['I1'], s['F12i'], s['F21i'], FIXED_T, roi_texture_map=s['roi'])[0]
             if device.type == 'cuda':
                 torch.cuda.synchronize()
-            times[i] = time.perf_counter() - t_start
+            elapsed = time.perf_counter() - t_start
 
             pred_t = (out     + mean).clamp(0.0, 1.0)
             gt_t   = (s['IT'] + mean).clamp(0.0, 1.0)
@@ -167,13 +198,11 @@ def validate(args):
 
             # ── whole-frame LPIPS ─────────────────────────────────────────
             lp_val = lpips_fn(pred_t * 2 - 1, gt_t * 2 - 1).mean().item()
-            lpips_scores[i] = lp_val
 
             # ── whole-frame Chamfer ───────────────────────────────────────
             pred_edges = (batch_dog(pred_t) > 0.5).float().squeeze(1)
             gt_edges   = (batch_dog(gt_t)   > 0.5).float().squeeze(1)
             ch_val = batch_chamfer_distance(gt_edges, pred_edges).mean().item()
-            chamfer_scores[i] = ch_val
 
             # ── ROI ───────────────────────────────────────────────────────
             labelFilePath = os.path.join(args.annotation_root, clip, '%s.json' % clip)
@@ -200,46 +229,123 @@ def validate(args):
             gt_roi_t   = to_metric_tensor(gt_roi,        device)
 
             # ── ROI LPIPS ─────────────────────────────────────────────────
-            lpips_roi_scores[i] = lpips_fn(pred_roi_t * 2 - 1, gt_roi_t * 2 - 1).mean().item()
+            roi_lp_val = lpips_fn(pred_roi_t * 2 - 1, gt_roi_t * 2 - 1).mean().item()
 
             # ── ROI Chamfer ───────────────────────────────────────────────
             pred_roi_edges = (batch_dog(pred_roi_t) > 0.5).float().squeeze(1)
             gt_roi_edges   = (batch_dog(gt_roi_t)   > 0.5).float().squeeze(1)
-            chamfer_roi_scores[i] = batch_chamfer_distance(gt_roi_edges, pred_roi_edges).mean().item()
+            roi_ch_val = batch_chamfer_distance(gt_roi_edges, pred_roi_edges).mean().item()
 
             # ── original pixel metrics ────────────────────────────────────
             this_psnr = compare_psnr(estimated, gt)
             this_ssim = compare_ssim(estimated, gt, channel_axis=-1, win_size=7, data_range=2.0)  # matches AnimeInterp's old compare_ssim defaults
             this_ie   = np.mean(np.sqrt(np.sum((estimated*255 - gt*255)**2, axis=2)))
 
-            psnrs[i] = this_psnr
-            ssims[i] = this_ssim
-            ies[i]   = this_ie
-
             # ── ROI pixel metrics ─────────────────────────────────────────
-            psnr_roi_scores[i] = compare_psnr(estimated_roi, gt_roi)
-            ssim_roi_scores[i] = compare_ssim(estimated_roi, gt_roi, channel_axis=-1, win_size=7, data_range=2.0)  # matches AnimeInterp's old compare_ssim defaults
+            this_roi_psnr = compare_psnr(estimated_roi, gt_roi)
+            this_roi_ssim = compare_ssim(estimated_roi, gt_roi, channel_axis=-1, win_size=7, data_range=2.0)  # matches AnimeInterp's old compare_ssim defaults
 
-            # ── per-difficulty accumulation ───────────────────────────────
-            lvl = diff[level]
-            diff_scores[lvl]['psnr'].append(this_psnr)
-            diff_scores[lvl]['ssim'].append(this_ssim)
-            diff_scores[lvl]['lpips'].append(lp_val)
-            diff_scores[lvl]['chamfer'].append(ch_val)
-            diff_scores[lvl]['time'].append(times[i])
+            row = {
+                'clip': clip, 'level': level, 'ckpt_sha': sha,
+                'psnr': this_psnr, 'ssim': this_ssim, 'ie': this_ie,
+                'lpips': lp_val, 'chamfer': ch_val,
+                'psnr_roi': this_roi_psnr, 'ssim_roi': this_roi_ssim,
+                'lpips_roi': roi_lp_val, 'chamfer_roi': roi_ch_val,
+                'time': elapsed,
+            }
+            # Flushed per clip: that is what makes a Ctrl-C cost one clip
+            # rather than the whole run.
+            writer.writerow(row)
+            handle.flush()
+            done[clip] = row
 
-    return (
-        psnrs, ssims, ies,
-        lpips_scores, chamfer_scores, times,
-        psnr_roi_scores, ssim_roi_scores,
-        lpips_roi_scores, chamfer_roi_scores,
-        diff_scores,
-        folders,
+
+def validate(args):
+    # Same loader as training/eval_checkpoints: 960x540, no crop, SGM flow + ROI map.
+    testset = AniTripletWithSGMFlow(
+        args.testset_root, args.flow_root, resize=TRAIN_SIZE, crop_size=None,
+        train=False, flow_names=args.flow_names, allow_partial_flow=True,
     )
+    n = len(testset) if args.limit is None else min(args.limit, len(testset))
+    clips = [os.path.basename(os.path.dirname(testset.samples[i][0][0])) for i in range(n)]
+
+    csv_path = os.path.join(args.store_path, CSV_NAME)
+    if args.restart and os.path.exists(csv_path):
+        os.remove(csv_path)
+
+    sha  = ckpt_sha(args.ckpt)
+    done = read_done(csv_path, sha)
+    todo = [i for i in range(n) if clips[i] not in done]
+    print('{} test triplets, evaluating {}: {} already scored, {} to go (ckpt {})'
+          .format(len(testset), n, n - len(todo), len(todo), sha))
+    sys.stdout.flush()
+
+    if todo and not args.summary_only:
+        is_new = not os.path.exists(csv_path)
+        with open(csv_path, 'a', newline='') as handle:
+            writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+            if is_new:
+                writer.writeheader()
+            score_clips(args, testset, clips, todo, sha, writer, handle, done)
+    elif todo:
+        print('--summary_only: reporting on the {} clips already scored.'.format(len(done)))
+
+    return [done[c] for c in clips if c in done]
+
+
+def column(rows, key):
+    return np.array([float(r[key]) for r in rows])
+
+
+def report(rows, store_path):
+    print()
+    print('Scored {} clips'.format(len(rows)))
+    print()
+
+    # ── whole-frame mean + std ────────────────────────────────────────────────
+    print('Whole PSNR     {}'.format(fmt_mean_std(column(rows, 'psnr'))))
+    print('Whole SSIM     {}'.format(fmt_mean_std(column(rows, 'ssim'))))
+    print('Whole IE       {}'.format(fmt_mean_std(column(rows, 'ie'))))
+    print('Whole LPIPS    {}'.format(fmt_mean_std(column(rows, 'lpips'),   fmt='E')))
+    print('Whole Chamfer  {}'.format(fmt_mean_std(column(rows, 'chamfer'), fmt='E')))
+    print('Time (s)       {}'.format(fmt_mean_std(column(rows, 'time'))))
+    print('Total time (s) {}'.format(column(rows, 'time').sum()))
+
+    print()
+
+    # ── ROI mean + std ────────────────────────────────────────────────────────
+    print('ROI PSNR     {}'.format(fmt_mean_std(column(rows, 'psnr_roi'))))
+    print('ROI SSIM     {}'.format(fmt_mean_std(column(rows, 'ssim_roi'))))
+    print('ROI LPIPS    {}'.format(fmt_mean_std(column(rows, 'lpips_roi'),   fmt='E')))
+    print('ROI Chamfer  {}'.format(fmt_mean_std(column(rows, 'chamfer_roi'), fmt='E')))
+
+    print()
+
+    # ── per-difficulty mean + std ─────────────────────────────────────────────
+    for value, lvl in LEVELS.items():
+        d = [r for r in rows if int(r['level']) == value]
+        if not d:
+            print('{}: no samples'.format(lvl))
+            continue
+        print('{} PSNR     {}'.format(lvl, fmt_mean_std(column(d, 'psnr'))))
+        print('{} SSIM     {}'.format(lvl, fmt_mean_std(column(d, 'ssim'))))
+        print('{} LPIPS    {}'.format(lvl, fmt_mean_std(column(d, 'lpips'),   fmt='E')))
+        print('{} Chamfer  {}'.format(lvl, fmt_mean_std(column(d, 'chamfer'), fmt='E')))
+        print('{} Time (s) {}'.format(lvl, fmt_mean_std(column(d, 'time'))))
+        print()
+
+    # ── write sorted txt files ────────────────────────────────────────────────
+    for name, fmt in [('psnr', '{}'), ('ssim', '{}'), ('ie', '{}'),
+                      ('lpips', '{:.4E}'), ('chamfer', '{:.4E}'), ('time', '{:.4f}')]:
+        with open(os.path.join(store_path, name + '.txt'), 'w') as f:
+            for r in sorted(rows, key=lambda r: float(r[name])):
+                f.write(('{}\t' + fmt + '\n').format(r['clip'], float(r[name])))
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument('--ckpt', default='checkpoints/ATD12K/roidai_final.pth')
+    parser.add_argument('--ckpt', default='checkpoints/ATD12K/best.pth',
+                        help="Part 3's best epoch by validation LPIPS; roidai_final.pth is the last epoch")
     parser.add_argument('--testset_root', default='datasets/ATD-12K/test_2k_540p')
     parser.add_argument('--flow_root', default='datasets/ATD-12K/test_2k_sgmfpn_pre_calc')
     parser.add_argument('--annotation_root', default='datasets/ATD-12K/test_2k_annotations')
@@ -247,60 +353,14 @@ if __name__ == "__main__":
     parser.add_argument('--store_path', default='outputs/metric_evaluation')
     parser.add_argument('--limit', type=int, default=None, help='evaluate only the first N triplets')
     parser.add_argument('--threads', type=int, default=4, help='CPU threads for the Gabor ROI bank')
+    parser.add_argument('--restart', action='store_true', help='discard results.csv and score every clip again')
+    parser.add_argument('--summary_only', action='store_true', help='report on results.csv without running the model')
     args = parser.parse_args()
 
     torch.set_num_threads(args.threads)
     os.makedirs(args.store_path, exist_ok=True)
 
-    (
-        psnrs, ssims, ies,
-        lpips_scores, chamfer_scores, times,
-        psnr_roi_scores, ssim_roi_scores,
-        lpips_roi_scores, chamfer_roi_scores,
-        diff_scores,
-        folder,
-    ) = validate(args)
-
-    n = len(folder)
-
-    # ── whole-frame mean + std ────────────────────────────────────────────────
-    print('Whole PSNR     {}'.format(fmt_mean_std(psnrs)))
-    print('Whole SSIM     {}'.format(fmt_mean_std(ssims)))
-    print('Whole IE       {}'.format(fmt_mean_std(ies)))
-    print('Whole LPIPS    {}'.format(fmt_mean_std(lpips_scores,   fmt='E')))
-    print('Whole Chamfer  {}'.format(fmt_mean_std(chamfer_scores, fmt='E')))
-    print('Time (s)       {}'.format(fmt_mean_std(times)))
-    print('Total time (s) {}'.format(times.sum()))
-
-    print()
-
-    # ── ROI mean + std ────────────────────────────────────────────────────────
-    print('ROI PSNR     {}'.format(fmt_mean_std(psnr_roi_scores)))
-    print('ROI SSIM     {}'.format(fmt_mean_std(ssim_roi_scores)))
-    print('ROI LPIPS    {}'.format(fmt_mean_std(lpips_roi_scores,   fmt='E')))
-    print('ROI Chamfer  {}'.format(fmt_mean_std(chamfer_roi_scores, fmt='E')))
-
-    print()
-
-    # ── per-difficulty mean + std ─────────────────────────────────────────────
-    for lvl in ['easy', 'mid', 'hard']:
-        d = diff_scores[lvl]
-        if len(d['psnr']) == 0:
-            print('{}: no samples'.format(lvl))
-            continue
-        print('{} PSNR     {}'.format(lvl, fmt_mean_std(d['psnr'])))
-        print('{} SSIM     {}'.format(lvl, fmt_mean_std(d['ssim'])))
-        print('{} LPIPS    {}'.format(lvl, fmt_mean_std(d['lpips'],   fmt='E')))
-        print('{} Chamfer  {}'.format(lvl, fmt_mean_std(d['chamfer'], fmt='E')))
-        print('{} Time (s) {}'.format(lvl, fmt_mean_std(d['time'])))
-        print()
-
-    # ── write sorted txt files ────────────────────────────────────────────────
-    for name, scores, fmt in [
-        ('psnr', psnrs, '{}'), ('ssim', ssims, '{}'), ('ie', ies, '{}'),
-        ('lpips', lpips_scores, '{:.4E}'), ('chamfer', chamfer_scores, '{:.4E}'),
-        ('time', times, '{:.4f}'),
-    ]:
-        with open(os.path.join(args.store_path, name + '.txt'), 'w') as f:
-            for index in sorted(range(n), key=lambda k: scores[k]):
-                f.write(('{}\t' + fmt + '\n').format(folder[index], scores[index]))
+    rows = validate(args)
+    if not rows:
+        raise SystemExit('no clips scored, nothing to report')
+    report(rows, args.store_path)
