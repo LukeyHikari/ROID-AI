@@ -229,4 +229,3 @@ web/debug_flows/*
 checkpoints/ATD12K/*
 checkpoints/QVI960/*
 outputs/
-train/make_val_subset.py
