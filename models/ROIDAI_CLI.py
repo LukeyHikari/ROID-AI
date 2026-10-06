@@ -21,7 +21,7 @@ if ROOT not in sys.path:
 
 WORK_SIZE = (960, 540)                 # (W, H): SGM's fixed size and the Part 3 training size
 IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp')
-OUTPUT_RE = re.compile(r'^\d+\.(png|jpg|bmp|tif|webp)(\.tmp)?$')
+OUTPUT_RE = re.compile(r'^\d{6}\.(png|jpg|bmp|tif|webp)(\.tmp)?$')
 SETTINGS_FILE = 'roidai_run.json'
 MANIFEST_FILE = 'frames.csv'
 DISK_ERRORS = {errno.ENOSPC, errno.EROFS, getattr(errno, 'EDQUOT', errno.ENOSPC)}
@@ -147,56 +147,8 @@ def list_keyframes(folder, endpoints):
     return [paths[0], paths[-1]] if endpoints and len(paths) > 2 else paths
 
 
-def _parse_frame_number(filename):
-    """Extract the leading integer from a filename, e.g. '3.jpg' -> 3, '005.png' -> 5."""
-    stem = os.path.splitext(filename)[0]
-    m = re.match(r'^(\d+)', stem)
-    if m is None:
-        return None
-    return int(m.group(1))
-
-
-def plan_folder_fill_gaps(src, out, args):
-    """Plan for --fill_gaps mode: parse frame numbers, detect the uniform gap, output only the midpoints."""
-    entries = []
-    for n in os.listdir(src):
-        if n.lower().endswith(IMAGE_EXTS) and not n.startswith('.') and os.path.isfile(os.path.join(src, n)):
-            num = _parse_frame_number(n)
-            if num is not None:
-                entries.append((num, n))
-    if len(entries) < 2:
-        raise ValueError(f'need at least 2 numbered frames in {src}, found {len(entries)}')
-    entries.sort()
-    nums = [e[0] for e in entries]
-    gaps = [nums[i + 1] - nums[i] for i in range(len(nums) - 1)]
-    if len(set(gaps)) != 1:
-        raise ValueError(f'frame gaps are not uniform in {src}: found gaps {sorted(set(gaps))}; '
-                         f'--fill_gaps requires a constant step between frame numbers')
-    gap = gaps[0]
-    if gap < 2:
-        raise ValueError(f'gap between frames is {gap}, nothing to fill (frames are already consecutive)')
-    keys = [os.path.join(src, e[1]) for e in entries]
-    # number of in-betweens per pair = gap - 1 (e.g. gap=2 -> 1 in-between)
-    m = gap - 1
-    pairs, rows = [], []
-    for i in range(len(entries) - 1):
-        num_a = entries[i][0]
-        outs = []
-        for j in range(1, m + 1):
-            mid_num = num_a + j
-            t = j / (m + 1)
-            out_path = os.path.join(out, f'{mid_num}.{args.ext}')
-            outs.append((t, out_path))
-            rows.append((mid_num, 'inbetween', entries[i][1], entries[i + 1][1], f'{t:.4f}'))
-        pairs.append({'a': keys[i], 'b': keys[i + 1], 'outs': outs})
-    rows.sort()
-    return {'src': src, 'out': out, 'keys': keys, 'key_outs': [], 'pairs': pairs, 'rows': rows}
-
-
 def plan_folder(src, out, args):
     """Key frames, pairs and numbered output files for one folder."""
-    if args.fill_gaps:
-        return plan_folder_fill_gaps(src, out, args)
     keys = list_keyframes(src, args.endpoints)
     m = args.inbetweens
     step = m if args.inbetweens_only else m + 1
@@ -332,9 +284,6 @@ def main():
     ap.add_argument('--endpoints', action='store_true',
                     help='use only the first and last image of each folder (e.g. ATD-12K triplets)')
     ap.add_argument('--inbetweens_only', action='store_true', help='do not write the key frames into the output')
-    ap.add_argument('--fill_gaps', action='store_true',
-                    help='input frames are numbered with gaps (e.g. 1.jpg, 3.jpg, 5.jpg); '
-                         'interpolate to fill the missing numbers (2.jpg, 4.jpg, ...) and output only those')
     ap.add_argument('--original_keys', action='store_true',
                     help='write key frames at full detail instead of through the same 960x540 round trip as '
                          'the in-betweens (sharper keys, but sharpness then alternates in the sequence)')
@@ -346,10 +295,6 @@ def main():
                     help='delete this run\'s old numbered frames in each output folder and regenerate everything')
     ap.add_argument('--dry_run', action='store_true', help='print the plan and exit without loading the model')
     args = ap.parse_args()
-    if args.fill_gaps and args.inbetweens_only:
-        ap.error('--fill_gaps already outputs only in-betweens; --inbetweens_only is redundant')
-    if args.fill_gaps and args.endpoints:
-        ap.error('--fill_gaps uses all numbered frames; --endpoints is not compatible')
 
     if args.inbetweens < 1:
         ap.error('--inbetweens must be at least 1')
@@ -369,7 +314,7 @@ def main():
     for f, n in zip(folders, output_names(folders)):
         try:
             plans.append(plan_folder(f, os.path.join(args.out_dir, n), args))
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
             log(f'{f} skipped: {exc}')
             skipped.append(f)
     sources = {os.path.realpath(p['src']) for p in plans}
@@ -391,8 +336,7 @@ def main():
             continue
         settings = {'checkpoint_sha256': sha, 'source': os.path.realpath(plan['src']),
                     'inbetweens': args.inbetweens, 'endpoints': args.endpoints,
-                    'inbetweens_only': args.inbetweens_only, 'fill_gaps': args.fill_gaps,
-                    'original_keys': args.original_keys, 'ext': args.ext,
+                    'inbetweens_only': args.inbetweens_only, 'original_keys': args.original_keys, 'ext': args.ext,
                     'key_frames': [os.path.basename(k) for k in plan['keys']]}
         conflict = None if args.overwrite else settings_conflict(plan['out'], settings)
         if conflict:
@@ -525,12 +469,8 @@ def main():
             log(f'   {f}')
     if skipped:
         log(f'{len(skipped)} folder(s) skipped: ' + ', '.join(skipped))
-    if args.fill_gaps:
-        log(f'make a video with: ffmpeg -framerate 24 -i {os.path.join(args.out_dir, "<folder>", "%d." + args.ext)} '
-            f'-c:v libx264 -pix_fmt yuv420p out.mp4')
-    else:
-        log(f'make a video with: ffmpeg -framerate 24 -i {os.path.join(args.out_dir, "<folder>", "%06d." + args.ext)} '
-            f'-c:v libx264 -pix_fmt yuv420p out.mp4')
+    log(f'make a video with: ffmpeg -framerate 24 -i {os.path.join(args.out_dir, "<folder>", "%06d." + args.ext)} '
+        f'-c:v libx264 -pix_fmt yuv420p out.mp4')
     return 1 if failed or skipped or stopped else 0
 
 
