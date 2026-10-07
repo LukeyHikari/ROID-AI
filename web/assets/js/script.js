@@ -89,11 +89,15 @@ async function triggerInterpolate() {
     preview.style.display = 'block';
     zone.classList.add('has-result');
 
-    // Wire download button — result is a PNG data-URI regardless of what the label says
+    // Download as JPEG; the server sends PNG, so re-encode through a canvas
     dlBtn.onclick = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = preview.naturalWidth;
+      canvas.height = preview.naturalHeight;
+      canvas.getContext('2d').drawImage(preview, 0, 0);
       const a = document.createElement('a');
-      a.href = result.result;
-      a.download = 'douga.png';
+      a.href = canvas.toDataURL('image/jpeg', 1);
+      a.download = 'douga.jpg';
       a.click();
     };
     dlWrap.classList.remove('hidden');
