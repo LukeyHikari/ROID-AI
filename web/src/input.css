@@ -251,6 +251,8 @@ h4, h5, h6 {
 .upload-zone.has-image,
 .output-zone.has-result {
   @apply p-0 border-solid flex-none min-h-0;
+  /* Aspect ratio applies inside the 2px border, so the frame fills it with no letterbox gap */
+  box-sizing: content-box;
 }
 
 .upload-zone.has-image > :not(.upload-preview),
