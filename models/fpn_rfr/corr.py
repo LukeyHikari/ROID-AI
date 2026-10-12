@@ -35,7 +35,7 @@ class CorrBlock:
             #create a local search window around each coordinate estimate
             dx = torch.linspace(-r, r, 2*r+1)
             dy = torch.linspace(-r, r, 2*r+1)
-            delta = torch.stack(torch.meshgrid(dy, dx), dim=-1).to(coords.device)
+            delta = torch.stack(torch.meshgrid(dy, dx, indexing='ij'), dim=-1).to(coords.device)
 
             #map coordinates to the current pyramid level
             centroid_lvl = coords.reshape(batch*h1*w1, 1, 1, 2) / 2**i
