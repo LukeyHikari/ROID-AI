@@ -282,6 +282,51 @@ h4, h5, h6 {
   object-fit: contain;
 }
 
+.output-zone.has-result .output-preview {
+  cursor: zoom-in;
+}
+
+/* ── Zoom viewer: full-screen, image moved by JS transforms ── */
+.viewer {
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background: rgb(10 8 20 / 0.92);
+}
+
+.viewer::backdrop {
+  background: transparent;
+}
+
+.viewer img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: none;
+  transform-origin: 0 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.viewer img.dragging {
+  cursor: grabbing;
+}
+
+.viewer-close {
+  @apply absolute top-4 right-5 w-11 h-11 rounded-full bg-white/10 text-white text-3xl leading-none
+         hover:bg-white/20 cursor-pointer;
+}
+
+.viewer-hint {
+  @apply absolute bottom-4 inset-x-0 text-center text-sm text-white/60 pointer-events-none;
+}
+
 /* ── Dedicated Example-Output Gallery Row ── */
 .gallery-card {
   @apply bg-card-bg border border-border rounded-2xl p-6 sm:p-7 transition-colors duration-150;
