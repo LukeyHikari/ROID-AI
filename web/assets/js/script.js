@@ -379,72 +379,6 @@ function prevGallerySet() {
 
 // ── TEAM MEMBERS DATA & POPULATION ──
 
-const defaultTeamMembers = [
-  {
-    id: "member-1",
-    name: "Member 1",
-    role: "Project Lead | Researcher | Developer",
-    bio: "Spearheaded the ROID-AI neural network architecture design, ROI-guided deformable convolution integration, and the official interactive research platform. Led the end-to-end implementation and repository workflows.",
-    image: "assets/images/team-member-1.jpg",
-    social: { github: "https://github.com/Jeim25", linkedin: "#", facebook: "#", email: "jeimv@example.com" },
-    contributions: [
-      "Engineered ROI detection & deformable convolution layers",
-      "Architected the web UI & evaluation benchmark dashboards",
-      "Managed repository pipelines and model deployment interfaces"
-    ]
-  },
-  {
-    id: "member-2",
-    name: "Member 2",
-    role: "Lead Developer | Researcher",
-    bio: "Focused on mathematical modeling of non-linear character motions, deformable offset estimation, and optical flow refinements to eliminate ghosting artifacts across large displacement keyframes.",
-    image: "assets/images/team-member-2.jpg",
-    social: { github: "#", linkedin: "#", facebook: "#", email: "member2@example.com" },
-    contributions: [
-      "Formulated 2D offset sampling for fast character animations",
-      "Conducted loss function optimization (L1, Perceptual & Smoothness)",
-      "Authored methodology & related works research literature"
-    ]
-  },
-  {
-    id: "member-3",
-    name: "Member 3",
-    role: "Researcher | Developer",
-    bio: "Managed the ATD-12K dataset curation, high-resolution keyframe pairing, data augmentation pipelines, and motion difficulty classification into Easy, Medium, and Hard cohorts.",
-    image: "assets/images/team-member-3.jpg",
-    social: { github: "#", linkedin: "#", facebook: "#", email: "member3@example.com" },
-    contributions: [
-      "Curated & normalized 2,000+ ATD-12k test triplets",
-      "Engineered data loaders and bounding box ROI annotators",
-      "Co-authored dataset methodology and validation documentation"
-    ]
-  },
-  {
-    id: "member-4",
-    name: "Member 4",
-    role: "Researcher | Developer",
-    bio: "Led quantitative validation across PSNR, SSIM, LPIPS, and Chamfer Distance metrics. Designed comparative benchmarks between ROID-AI and baseline state-of-the-art models like AnimeInterp.",
-    image: "assets/images/team-member-4.jpg",
-    social: { github: "#", linkedin: "#", facebook: "#", email: "member4@example.com" },
-    contributions: [
-      "Executed statistical metric computations across 2k triplets",
-      "Created qualitative visual comparison reports for anime studios",
-      "Led thesis results documentation and comparative analyses"
-    ]
-  }
-];
-
-async function loadTeamMembers() {
-  try {
-    const res = await fetch('./data/team.json');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.info('Loaded fallback team members:', err.message);
-    return defaultTeamMembers;
-  }
-}
-
 // SVG icon helpers — keeps renderTeamCard readable
 const socialIcons = {
   github: `<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>`,
@@ -470,7 +404,7 @@ function renderTeamCard(member) {
   if (s.github && s.github !== '#')   links.push(buildSocialLink(s.github, socialIcons.github, 'GitHub'));
   if (s.linkedin && s.linkedin !== '#') links.push(buildSocialLink(s.linkedin, socialIcons.linkedin, 'LinkedIn'));
   if (s.facebook && s.facebook !== '#') links.push(buildSocialLink(s.facebook, socialIcons.facebook, 'Facebook'));
-  if (s.email) {
+  if (s.email && s.email !== '#') {
     const href = s.email.startsWith('mailto:') ? s.email : `mailto:${s.email}`;
     links.push(buildSocialLink(href, socialIcons.email, 'Email'));
   }
@@ -502,12 +436,15 @@ function renderTeamCard(member) {
     </article>`;
 }
 
+// Team cards come from data/team.json; "#" hides a social button until it is filled in
 async function populateTeamMembers() {
   const container = document.getElementById('teamGrid');
   if (!container) return;
-
-  const team = await loadTeamMembers();
-  if (Array.isArray(team) && team.length > 0) {
-    container.innerHTML = team.map(renderTeamCard).join('');
+  try {
+    const res = await fetch('./data/team.json');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    container.innerHTML = (await res.json()).map(renderTeamCard).join('');
+  } catch (err) {
+    container.innerHTML = `<p class="text-text-muted text-center col-span-full">Team details couldn't be loaded (${err.message}).</p>`;
   }
 }
