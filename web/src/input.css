@@ -251,6 +251,8 @@ h4, h5, h6 {
 .upload-zone.has-image,
 .output-zone.has-result {
   @apply p-0 border-solid flex-none min-h-0;
+  /* Aspect ratio applies inside the 2px border, so the frame fills it with no letterbox gap */
+  box-sizing: content-box;
 }
 
 .upload-zone.has-image > :not(.upload-preview),
@@ -278,6 +280,51 @@ h4, h5, h6 {
   width: 100%;
   height: 100%;
   object-fit: contain;
+}
+
+.output-zone.has-result .output-preview {
+  cursor: zoom-in;
+}
+
+/* ── Zoom viewer: full-screen, image moved by JS transforms ── */
+.viewer {
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background: rgb(10 8 20 / 0.92);
+}
+
+.viewer::backdrop {
+  background: transparent;
+}
+
+.viewer img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: none;
+  transform-origin: 0 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.viewer img.dragging {
+  cursor: grabbing;
+}
+
+.viewer-close {
+  @apply absolute top-4 right-5 w-11 h-11 rounded-full bg-white/10 text-white text-3xl leading-none
+         hover:bg-white/20 cursor-pointer;
+}
+
+.viewer-hint {
+  @apply absolute bottom-4 inset-x-0 text-center text-sm text-white/60 pointer-events-none;
 }
 
 /* ── Dedicated Example-Output Gallery Row ── */

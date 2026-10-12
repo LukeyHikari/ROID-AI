@@ -18,8 +18,21 @@ document.addEventListener('DOMContentLoaded', () => {
 // ── MAIN TOOL UPLOAD ──
 function triggerUpload(idx) { document.getElementById('fileInput' + idx).click(); }
 
-function loadFrame(file, idx) {
+async function loadFrame(file, idx) {
   if (!file) return;
+  // Only real JPGs: checks the file's first bytes (FF D8 FF), so a renamed PNG is rejected too
+  const head = new Uint8Array(await file.slice(0, 3).arrayBuffer());
+  if (head[0] !== 0xFF || head[1] !== 0xD8 || head[2] !== 0xFF) {
+    alert('Only JPG files are accepted.');
+    return;
+  }
+  const bmp = await createImageBitmap(file);
+  const [w, h] = [bmp.width, bmp.height];
+  bmp.close();
+  if (w !== 1920 || h !== 1080) {
+    alert(`Frames must be exactly 1920×1080 (this one is ${w}×${h}).`);
+    return;
+  }
   const zone = document.getElementById('dropzone' + idx);
   const preview = document.getElementById('preview' + idx);
   const reader = new FileReader();
@@ -90,11 +103,15 @@ async function triggerInterpolate() {
     preview.style.display = 'block';
     zone.classList.add('has-result');
 
-    // Wire download button — result is a PNG data-URI regardless of what the label says
+    // Download as JPEG; the server sends PNG, so re-encode through a canvas
     dlBtn.onclick = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = preview.naturalWidth;
+      canvas.height = preview.naturalHeight;
+      canvas.getContext('2d').drawImage(preview, 0, 0);
       const a = document.createElement('a');
-      a.href = result.result;
-      a.download = 'douga.png';
+      a.href = canvas.toDataURL('image/jpeg', 1);
+      a.download = 'douga.jpg';
       a.click();
     };
     dlWrap.classList.remove('hidden');
@@ -108,6 +125,66 @@ async function triggerInterpolate() {
   } finally {
     zone.classList.remove('is-loading');
   }
+}
+
+// ── ZOOM VIEWER (click the generated frame) ──
+const viewer = document.getElementById('viewer');
+const vImg = document.getElementById('viewerImg');
+let vScale = 1, vFit = 1, vX = 0, vY = 0, vDrag = null, vMoved = false;
+
+function applyView() {
+  vImg.style.transform = `translate(${vX}px, ${vY}px) scale(${vScale})`;
+  // Show real pixels once zoomed in, so artifacts aren't hidden by smoothing
+  vImg.style.imageRendering = vScale >= 2 ? 'pixelated' : 'auto';
+}
+
+function fitView() {
+  vFit = vScale = Math.min(innerWidth / vImg.naturalWidth, innerHeight / vImg.naturalHeight);
+  vX = (innerWidth - vImg.naturalWidth * vScale) / 2;
+  vY = (innerHeight - vImg.naturalHeight * vScale) / 2;
+  applyView();
+}
+
+function openViewer(src) {
+  vImg.src = src;
+  viewer.showModal();
+  vImg.decode().then(fitView);
+}
+
+if (viewer) {
+  document.getElementById('outputPreview').addEventListener('click', e => openViewer(e.target.src));
+
+  // Zoom toward the cursor
+  viewer.addEventListener('wheel', e => {
+    e.preventDefault();
+    const next = Math.min(Math.max(vScale * Math.exp(-e.deltaY * 0.0015), vFit * 0.5), 32);
+    vX = e.clientX - (e.clientX - vX) * (next / vScale);
+    vY = e.clientY - (e.clientY - vY) * (next / vScale);
+    vScale = next;
+    applyView();
+  }, { passive: false });
+
+  vImg.addEventListener('pointerdown', e => {
+    vDrag = { x: e.clientX - vX, y: e.clientY - vY };
+    vMoved = false;
+    vImg.setPointerCapture(e.pointerId);
+    vImg.classList.add('dragging');
+  });
+  vImg.addEventListener('pointermove', e => {
+    if (!vDrag) return;
+    vX = e.clientX - vDrag.x;
+    vY = e.clientY - vDrag.y;
+    vMoved = true;
+    applyView();
+  });
+  vImg.addEventListener('pointerup', () => { vDrag = null; vImg.classList.remove('dragging'); });
+  vImg.addEventListener('dblclick', fitView);
+
+  // Click on the dark background closes, but not at the end of a drag
+  viewer.addEventListener('click', e => {
+    if (e.target === viewer && !vMoved) viewer.close();
+    vMoved = false;
+  });
 }
 
 // ── FAQ ──

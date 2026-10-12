@@ -1,6 +1,22 @@
 """
 fpn_rfr.py — FPN Recurrent Flow Refinement (Stage 9).
 
+How it works, in plain words (one call estimates the flow from image1 to image2):
+
+  1. Features: both frames go through the frozen VGG-19 and the FPN; only level p4
+     (256 channels, 1/8 of the frame size) is used from here on.
+  2. Correlation: every p4 position of image1 is compared with every p4 position of
+     image2, giving a "how similar" volume kept at 4 scales.
+  3. Starting guess: the coarse SGM flow is shrunk to 1/8 size. A small network
+     (ErrorAttention) looks at image1, the warping error, the flow and the ROI map,
+     and turns down the parts of the guess it does not trust.
+  4. Refinement: a ConvGRU runs 12 times. Each time it looks up the correlation at the
+     current guess and predicts a small correction to the flow.
+  5. ROI gate: each correction is scaled by a gate built from the ROI texture map, so
+     flat, textureless regions barely move and detailed regions refine fully.
+  6. Output: the 1/8-size flow is upsampled 8x with learned weights and rescaled to
+     full-resolution pixels.
+
 Refactor of AnimeInterp's RFR (`models/rfr_model/rfr_new.py`) with the two
 modifications specified by the thesis:
 
@@ -505,6 +521,7 @@ class FPNRFR(nn.Module):
                 RuntimeWarning, stacklevel=2,
             )
         H, W = image1.size()[2:4]
+        # Step 1: get the p4 features of both frames (1/8 size, 256 channels)
         # p4 is index 3 of [p1..p5]. Reuse the caller's pyramid when given.
         p4_0 = (pyramid1 if pyramid1 is not None else self.compute_pyramid(image1))[3]
         p4_1 = (pyramid2 if pyramid2 is not None else self.compute_pyramid(image2))[3]
@@ -526,6 +543,7 @@ class FPNRFR(nn.Module):
                 f"be >= {need}px (or lower corr_levels)."
             )
 
+        # Shrink the ROI texture map to the p4 size so it lines up with the features
         # ── ROI texture map -> (N, 1, h8, w8) ───────────────────────────────
         have_roi = roi_texture_map is not None
         if have_roi:
@@ -552,6 +570,7 @@ class FPNRFR(nn.Module):
                        else torch.full_like(roi_8, 0.5))
         gate_active = have_roi and self.use_roi_gate
 
+        # Step 3: turn the coarse SGM flow into a trusted starting guess
         # ── Coarse-flow initialization, gated by ErrorAttention ─────────────
         if flow_init is not None:
             flow_init_resize = F.interpolate(flow_init, size=(h8, w8), mode='nearest')
@@ -588,11 +607,13 @@ class FPNRFR(nn.Module):
                 im18 = im18 / 127.5 - 1.0
                 im28 = im28 / 127.5 - 1.0
 
+                # Warp image2 back with the guess; where it doesn't match image1, the guess is wrong
                 warp21 = backwarp(im28, flow_init_resize)
                 error21 = torch.sum(torch.abs(warp21 - im18), dim=1, keepdim=True)
 
                 # *** ROI texture map concatenated with the coarse-flow init ***
                 attn_in = torch.cat([im18, error21, flow_init_resize, roi_init_in], dim=1)
+                # Confidence per pixel between 0 and 1; low confidence shrinks the guess
                 gate = torch.exp(-self.attention2(attn_in) ** 2)
                 # use_gated_init=False reproduces baseline, which computed this
                 # gate and then discarded it (see the forward_pred call below).
@@ -607,17 +628,20 @@ class FPNRFR(nn.Module):
             error21 = torch.zeros(image1.size(0), 1, h8, w8,
                                   device=image1.device, dtype=image1.dtype)
 
+        # Step 5 (prepared): the ROI gate, applied to every correction in the loop
         # ROI is static across iterations, so the per-iteration gate is built
         # once here rather than recomputed inside the loop.  None when no ROI
         # map was supplied or the gate is ablated off.
         roi_gate = self.roi_gate_fn(roi_8) if gate_active else None
 
+        # Steps 2 and 4: correlation + 12 refinement steps, in forward_pred()
         # Baseline passed the UNGATED flow_init_resize here and discarded the
         # gated tensor; passing the gated one is what makes the ROI concat
         # above actually reach the refinement loop.
         f12s, f12, f12_init = self.forward_pred(
             p4_0, p4_1, iters, flow_init_gated, roi_gate, upsample, test_mode)
 
+        # Step 6: convert the flow to full-resolution pixels
         # Maps displacements expressed on the 8x-upsampled p4 grid back to
         # full-resolution pixels.  Same out-of-place reasoning as init_scale.
         out_scale = torch.tensor(
@@ -655,6 +679,7 @@ class FPNRFR(nn.Module):
         hdim = self.hidden_dim
         cdim = self.context_dim
 
+        # Step 2: build the correlation volume once; each loop step only looks it up
         corr_fn = CorrBlock(fmap1, fmap2, num_levels=self.args.corr_levels,
                            radius=self.args.corr_radius)
 
@@ -667,11 +692,14 @@ class FPNRFR(nn.Module):
             net = torch.tanh(net)
             inp = torch.relu(inp)
 
+        # The GRU's memory (net) and fixed context (inp) both come from image1's features
+        # coords0 = each pixel's own position; coords1 = where it currently moves to
         coords0, coords1 = self.initialize_flow(fmap1)
 
         if flow_init is not None:
             coords1 = coords1 + flow_init
 
+        # Step 4: refine the flow 12 times
         flow_predictions = []
         for itr in range(iters):
             coords1 = coords1.detach()
@@ -691,10 +719,12 @@ class FPNRFR(nn.Module):
                     # a drive-by correction.
                     coords1 = coords1 + flow_init
 
+            # Look up how well each pixel matches around its current target position
             corr = corr_fn(coords1)
             flow = coords1 - coords0
 
             with autocast('cuda', enabled=getattr(self.args, 'mixed_precision', False)):
+                # The GRU updates its memory and predicts a correction (delta_flow)
                 net, up_mask, delta_flow = self.update_block(net, inp, corr, flow)
 
             # *** ROI acts on every one of the T iterations, not just the init ***
@@ -706,6 +736,7 @@ class FPNRFR(nn.Module):
             # F(t+1) = F(t) + delta(t)
             coords1 = coords1 + delta_flow
 
+            # Upsample this step's flow 8x so every step can be supervised in training
             if up_mask is None:
                 flow_up = upflow8(coords1 - coords0)
             else:

@@ -38,7 +38,7 @@ app = Flask(__name__)
 CORS(app)
 
 # ── Load models once at startup ───────────────────────────────────────────────
-CHECKPOINT = os.path.join(PROJECT_ROOT, 'checkpoints', 'ATD12K', 'roidai_final.pth')
+CHECKPOINT = os.path.join(PROJECT_ROOT, 'checkpoints', 'ATD12K', '28.pth')
 
 # train/atd_12k.py normalises with these; the model undoes it internally
 # (ROIDAI.forward). ToTensor alone left every pixel offset by +MEAN.
@@ -64,10 +64,12 @@ model.eval()
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def decode_b64(b64_str):
-    """Browser data-URI → numpy HWC uint8 RGB."""
+    """Browser data-URI → numpy HWC uint8 RGB, or None if it isn't a real JPG."""
     _, data = b64_str.split(',', 1)
-    img = Image.open(io.BytesIO(base64.b64decode(data))).convert('RGB')
-    return np.array(img)
+    img = Image.open(io.BytesIO(base64.b64decode(data)))
+    if img.format != 'JPEG':  # Checks the actual content, so renamed PNGs are rejected
+        return None
+    return np.array(img.convert('RGB'))
 
 def encode_numpy(np_img):
     """numpy HWC uint8 → base64 PNG data-URI."""
@@ -105,7 +107,11 @@ def interpolate():
         # Decode images from browser (RGB)
         img0_rgb = decode_b64(data['frame0'])
         img1_rgb = decode_b64(data['frame1'])
-        t = float(data.get('t', 0.5))
+        if img0_rgb is None or img1_rgb is None:
+            return jsonify({'success': False, 'error': 'Only JPG files are accepted.'}), 400
+        if img0_rgb.shape[:2] != (1080, 1920) or img1_rgb.shape[:2] != (1080, 1920):
+            return jsonify({'success': False, 'error': 'Frames must be exactly 1920x1080.'}), 400
+        t =float(data.get('t', 0.5))
 
         # Everything runs at WORK_SIZE: SGM resizes to it regardless, so any
         # other input size leaves the coarse flow at a different resolution

@@ -175,6 +175,7 @@ def score_clips(args, testset, clips, todo, sha, writer, handle, done):
 
             # _read_sample, not __getitem__: the latter silently skips to the
             # next clip on a read error, which would misalign clip name and scores.
+            # [GT SOURCE] s['IT'] is the ground-truth middle frame; s['I0'] / s['I1'] are the key frames
             s = {k: v.unsqueeze(0).to(device) for k, v in testset._read_sample(i).items()}
 
             # Synchronize around the forward pass: CUDA runs async, so without it
@@ -182,19 +183,22 @@ def score_clips(args, testset, clips, todo, sha, writer, handle, done):
             if device.type == 'cuda':
                 torch.cuda.synchronize()
             t_start = time.perf_counter()
+            # [GENERATED DOUGA] the model's in-between frame, still mean-subtracted
             out = model(s['I0'], s['I1'], s['F12i'], s['F21i'], FIXED_T, roi_texture_map=s['roi'])[0]
             if device.type == 'cuda':
                 torch.cuda.synchronize()
             elapsed = time.perf_counter() - t_start
 
-            pred_t = (out     + mean).clamp(0.0, 1.0)
-            gt_t   = (s['IT'] + mean).clamp(0.0, 1.0)
+            # ── EVALUATED TENSORS: generated douga and GT, both (1, 3, H, W) in [0, 1] ──
+            pred_t = (out     + mean).clamp(0.0, 1.0)  # generated douga tensor (LPIPS / Chamfer input)
+            gt_t   = (s['IT'] + mean).clamp(0.0, 1.0)  # GT tensor (LPIPS / Chamfer input)
 
             os.makedirs(os.path.join(args.store_path, clip), exist_ok=True)
             to_img(pred_t[0].cpu()).save(os.path.join(args.store_path, clip, 'frame2.png'))
 
-            estimated = pred_t[0].cpu().numpy().transpose(1, 2, 0)
-            gt        = gt_t[0].cpu().numpy().transpose(1, 2, 0)
+            # Same two images as (H, W, 3) numpy arrays for PSNR / SSIM / IE
+            estimated = pred_t[0].cpu().numpy().transpose(1, 2, 0)  # generated douga
+            gt        = gt_t[0].cpu().numpy().transpose(1, 2, 0)    # GT
 
             # ── whole-frame LPIPS ─────────────────────────────────────────
             lp_val = lpips_fn(pred_t * 2 - 1, gt_t * 2 - 1).mean().item()
@@ -224,9 +228,9 @@ def score_clips(args, testset, clips, todo, sha, writer, handle, done):
             estimated_roi = estimated[RoI_y:RoI_y+RoI_H, RoI_x:RoI_x+RoI_W, :]
             gt_roi        = gt[RoI_y:RoI_y+RoI_H,        RoI_x:RoI_x+RoI_W, :]
 
-            # ── ROI tensors ───────────────────────────────────────────────
-            pred_roi_t = to_metric_tensor(estimated_roi, device)
-            gt_roi_t   = to_metric_tensor(gt_roi,        device)
+            # ── ROI tensors: motion-RoI crops of the generated douga and GT ──
+            pred_roi_t = to_metric_tensor(estimated_roi, device)  # generated douga, RoI crop
+            gt_roi_t   = to_metric_tensor(gt_roi,        device)  # GT, RoI crop
 
             # ── ROI LPIPS ─────────────────────────────────────────────────
             roi_lp_val = lpips_fn(pred_roi_t * 2 - 1, gt_roi_t * 2 - 1).mean().item()
