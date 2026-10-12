@@ -17,8 +17,21 @@ document.addEventListener('DOMContentLoaded', () => {
 // ── MAIN TOOL UPLOAD ──
 function triggerUpload(idx) { document.getElementById('fileInput' + idx).click(); }
 
-function loadFrame(file, idx) {
+async function loadFrame(file, idx) {
   if (!file) return;
+  // Only real JPGs: checks the file's first bytes (FF D8 FF), so a renamed PNG is rejected too
+  const head = new Uint8Array(await file.slice(0, 3).arrayBuffer());
+  if (head[0] !== 0xFF || head[1] !== 0xD8 || head[2] !== 0xFF) {
+    alert('Only JPG files are accepted.');
+    return;
+  }
+  const bmp = await createImageBitmap(file);
+  const [w, h] = [bmp.width, bmp.height];
+  bmp.close();
+  if (w !== 1920 || h !== 1080) {
+    alert(`Frames must be exactly 1920×1080 (this one is ${w}×${h}).`);
+    return;
+  }
   const zone = document.getElementById('dropzone' + idx);
   const preview = document.getElementById('preview' + idx);
   const reader = new FileReader();
