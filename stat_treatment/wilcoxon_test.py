@@ -63,12 +63,14 @@ def load_and_validate(path: str) -> pd.DataFrame:
         sys.exit(1)
 
     df = pd.read_csv(path)
-    missing = [col for col in METRICS if col not in df.columns]
+    missing = [col for col in ["clip", *METRICS] if col not in df.columns]
     if missing:
         print(f"[ERROR] Missing columns in {os.path.basename(path)}: {missing}")
         sys.exit(1)
 
-    return df
+    # A killed metric_evaluation run leaves a half-written row, then re-scores that clip on resume
+    df = df.dropna(subset=list(METRICS)).drop_duplicates("clip", keep="last")
+    return df[["clip", *METRICS]]
 
 
 def run_wilcoxon_test(
@@ -208,10 +210,10 @@ def compute_hodges_lehmann(d_oriented: np.ndarray, alpha: float) -> tuple:
     mean_w = n * (n + 1) / 4.0
     sd_w = math.sqrt(n * (n + 1) * (2 * n + 1) / 24.0)
     z = scipy_norm.ppf(1.0 - alpha)
-    k = max(int(math.floor(mean_w - z * sd_w)), 0)
+    # C_alpha is a 1-based order statistic (Hollander & Wolfe), so index C_alpha - 1
+    k = max(int(math.floor(mean_w - z * sd_w)), 1)
 
-    walsh_sorted = np.sort(walsh)
-    ci_lower = float(walsh_sorted[k])
+    ci_lower = float(np.partition(walsh, k - 1)[k - 1])
 
     return hl_median, ci_lower
 
@@ -252,22 +254,19 @@ def main():
     df_roid = load_and_validate(args.roid_csv)
     df_anime = load_and_validate(args.anime_csv)
 
-    # Verify paired alignment
-    if len(df_roid) != len(df_anime):
-        print(
-            f"[ERROR] Row count mismatch: ROID-AI has {len(df_roid)} rows, "
-            f"Anime Interp has {len(df_anime)} rows."
-        )
+    # Pair rows by clip name; results.csv is in scoring order, not test-set order
+    paired = df_roid.merge(df_anime, on="clip", suffixes=("_roid", "_anime"))
+    if len(paired) == 0:
+        print("[ERROR] No clips in common between the two files.")
         sys.exit(1)
-
-    if not (df_roid["clip"].values == df_anime["clip"].values).all():
+    if len(paired) != len(df_roid) or len(paired) != len(df_anime):
         print(
-            "[WARNING] Clip order differs between the two files. "
-            "Aligning by 'clip' column..."
+            f"[WARNING] Only {len(paired)} clips are in both files "
+            f"(ROID-AI {len(df_roid)}, Anime Interp {len(df_anime)}); "
+            "testing the common clips only."
         )
-        df_anime = df_anime.set_index("clip").loc[df_roid["clip"]].reset_index()
 
-    n_samples = len(df_roid)
+    n_samples = len(paired)
 
     # ── Print header ─────────────────────────────────────────────────
     print("=" * 72)
@@ -296,8 +295,8 @@ def main():
         label = cfg["label"]
         direction = cfg["direction"]
 
-        roid_vals = df_roid[col].values.astype(float)
-        anime_vals = df_anime[col].values.astype(float)
+        roid_vals = paired[f"{col}_roid"].values.astype(float)
+        anime_vals = paired[f"{col}_anime"].values.astype(float)
 
         stat, p_value = run_wilcoxon_test(roid_vals, anime_vals, direction)
 
@@ -340,24 +339,14 @@ def main():
 
     # ── Holm correction (only when --holm is passed) ─────────────────
     if args.holm:
-        try:
-            from statsmodels.stats.multitest import multipletests
-        except ImportError:
-            print(
-                "[ERROR] statsmodels is required for Holm correction but is "
-                "not installed.\n"
-                "  Install it with:  pip install statsmodels"
-            )
-            sys.exit(1)
+        from statsmodels.stats.multitest import multipletests
 
         p_raw = [r["p_value"] for r in results]
-        reject, p_adjusted, _, _ = multipletests(
-            p_raw, alpha=ALPHA, method="holm"
-        )
+        reject, p_adjusted, _, _ = multipletests(p_raw, alpha=ALPHA, method="holm")
 
-        for i, r in enumerate(results):
-            r["p_holm"] = p_adjusted[i]
-            r["significant_holm"] = bool(reject[i])
+        for r, p_adj, rej in zip(results, p_adjusted, reject):
+            r["p_holm"] = p_adj
+            r["significant_holm"] = bool(rej)
 
     # ── Display results ──────────────────────────────────────────────
     for r in results:
@@ -495,7 +484,7 @@ def main():
         print()
         print("  r = rank-biserial correlation (positive = ROID-AI better).")
         print("  HL diff = Hodges-Lehmann median difference (positive = ROID-AI better).")
-        print(f"  CI lower = lower bound of one-sided 95% CI [{{}}, +inf).")
+        print("  CI lower = lower bound of one-sided 95% CI [CI lower, +inf) for the HL diff.")
 
 
 if __name__ == "__main__":
