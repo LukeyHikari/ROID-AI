@@ -36,6 +36,20 @@ difference is a cheap stand-in for motion; the scores are cached per dataset.
 The best epoch by validation LPIPS is kept as ``best.pth``. The validation set
 must not be derived from the test set.
 
+Loss options
+~~~~~~~~~~~~
+``--ssim_weight`` and ``--l1_weight`` compose the training loss:
+``l1_weight * L1 + ssim_weight * (1 - SSIM) + lpips_weight * LPIPS``.
+The default (``--l1_weight 1 --ssim_weight 0 --lpips_weight 0.1``) reproduces
+the L1 + 0.1×LPIPS(vgg) baseline. Setting ``--lpips_weight 0 --ssim_weight 5``
+trains against SSIM directly, trading LPIPS headroom for SSIM.
+
+``--select_metric`` picks which validation metric controls ``best.pth``:
+``lpips`` (default, lower-is-better), ``ssim`` (higher-is-better), or ``psnr``
+(higher-is-better). The validation set MUST be disjoint from the 2000-clip
+test set; hyperparameters (the SSIM weight) must be chosen on validation, not
+on test, to avoid overfitting to the held-out evaluation.
+
 **Augmentation has to move the flow with the images.** The crop region is shared
 exactly; a horizontal flip mirrors the flow field *and* negates its horizontal
 component; a sequence reversal swaps ``F12i`` and ``F21i``. Getting any of these
@@ -80,7 +94,8 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from train.augmentor import TripletAugmentor, to_image_tensor    # noqa: E402
-from train.losses import build_frame_loss, frame_l1_loss, psnr  # noqa: E402
+from train.losses import (build_frame_loss, frame_l1_loss,      # noqa: E402
+                          psnr, ssim_metric)
 from train.checkpoint import (atomic_save, describe_loaded,      # noqa: E402
                               export_final, extract_state,
                               load_newest_valid, numbered_checkpoints,
@@ -350,6 +365,15 @@ def main():
     ap.add_argument('--lpips_weight', type=float, default=0.1,
                     help='weight on an LPIPS term added to the L1 loss (0 = pixel loss only, '
                          'the original spec configuration).')
+    ap.add_argument('--ssim_weight', type=float, default=0.0,
+                    help='weight on a (1 - SSIM) term; 0 = no SSIM in the loss. '
+                         'Mirrors the scorer\'s skimage SSIM (uniform 7x7, data_range=2.0).')
+    ap.add_argument('--l1_weight', type=float, default=1.0,
+                    help='weight on the L1 term (0 = no L1 in the loss)')
+    ap.add_argument('--select_metric', default='lpips',
+                    choices=['lpips', 'ssim', 'psnr'],
+                    help='validation metric for best.pth selection: lpips (lower-is-better), '
+                         'ssim or psnr (higher-is-better). Default matches the existing behaviour.')
     ap.add_argument('--lpips_net', default='vgg', choices=['vgg', 'alex'],
                     help='backbone for the LPIPS term. Score with the OTHER one, or a model '
                          'trained against a network flatters itself when measured by it.')
@@ -423,7 +447,9 @@ def main():
     model = nn.DataParallel(model) if torch.cuda.device_count() > 1 else model
     core = model.module if isinstance(model, nn.DataParallel) else model
 
-    loss_fn = build_frame_loss(args.lpips_weight, args.lpips_net, MEAN, device)
+    loss_fn = build_frame_loss(args.lpips_weight, args.lpips_net, MEAN, device,
+                               ssim_weight=args.ssim_weight,
+                               l1_weight=args.l1_weight)
     optimizer = optim.Adam(params, lr=args.lr)   # no weight decay, no scheduler
 
     nonfinite = 0
@@ -438,6 +464,15 @@ def main():
         optimizer.load_state_dict(ckpt['optimizer'])
         start_epoch = ckpt['epoch'] + 1
         best = ckpt.get('best', best)
+        # Resume safety: if the checkpoint was saved with a different
+        # select_metric, the stored 'best' is incomparable — reset it.
+        old_metric = ckpt.get('select_metric')
+        if old_metric is not None and old_metric != args.select_metric:
+            print(f"  WARNING: checkpoint used select_metric='{old_metric}' "
+                  f"but this run uses '{args.select_metric}'; resetting best "
+                  f"to inf so the old value is not compared against a "
+                  f"different metric.")
+            best = float('inf')
         print(f"  resumed {resume_path}; continuing from epoch {start_epoch}")
         describe_loaded(resume_path, ckpt)
 
@@ -516,12 +551,27 @@ def main():
 
         score = None
         if valloader is not None:
-            val_l1, val_psnr, val_lpips = evaluate(model, valloader, device, args)
-            line += f" | val_L1: {val_l1:.6f} val_PSNR: {val_psnr:.3f} dB"
-            if val_lpips is not None:
-                line += f" val_LPIPS: {val_lpips:.3f}"
-            # lower is better: LPIPS when available, else negative PSNR
-            score = val_lpips if val_lpips is not None else -val_psnr
+            val = evaluate(model, valloader, device, args)
+            line += (f" | val_L1: {val['l1']:.6f} val_PSNR: {val['psnr']:.3f} dB"
+                     f" val_SSIM: {val['ssim']:.4f}")
+            if val['lpips'] is not None:
+                line += f" val_LPIPS: {val['lpips']:.3f}"
+            # Best-checkpoint selection by --select_metric.  Lower score is
+            # better internally: LPIPS is already lower-is-better; SSIM and
+            # PSNR are higher-is-better, so negate them.
+            metric_map = {
+                'lpips': val['lpips'],
+                'ssim': -val['ssim'] if val['ssim'] is not None else None,
+                'psnr': -val['psnr'],
+            }
+            score = metric_map[args.select_metric]
+            if score is None:
+                # Requested metric unavailable (e.g. lpips not installed).
+                fallback = -val['psnr']
+                print(f"  WARNING: --select_metric='{args.select_metric}' is "
+                      f"unavailable; falling back to negative PSNR for "
+                      f"best-checkpoint selection.")
+                score = fallback
 
         print(line)
         with open(args.log_file, 'a') as f:
@@ -534,6 +584,7 @@ def main():
             'optimizer': optimizer.state_dict(),
             'epoch': epoch,
             'best': best,
+            'select_metric': args.select_metric,
             'args': vars(args),
         }
         atomic_save(state, os.path.join(args.checkpoint_dir, f"{epoch}.pth"), critical=False)
@@ -576,16 +627,17 @@ def _eval_lpips_net(device):
 
 @torch.no_grad()
 def evaluate(model, loader, device, args):
-    """Mean L1, PSNR and LPIPS on the held-out split.
+    """Mean L1, PSNR, SSIM and LPIPS on the held-out split.
 
-    LPIPS is reported x100, the scale the published comparison table uses, or
-    None when the lpips package is unavailable.
+    Returns a dict with keys ``l1``, ``psnr``, ``ssim``, ``lpips``.
+    LPIPS is reported x100 (the scale the published comparison table uses),
+    or None when the lpips package is unavailable.
     """
     model.eval()
     net = _eval_lpips_net(device)
     mean = torch.tensor(MEAN, device=device).view(1, 3, 1, 1)
     lpips_total = 0.0
-    l1_total, psnr_total, n = 0.0, 0.0, 0
+    l1_total, psnr_total, ssim_total, n = 0.0, 0.0, 0.0, 0
     for batch in loader:
         I0 = batch['I0'].to(device)
         IT = batch['IT'].to(device)
@@ -596,6 +648,7 @@ def evaluate(model, loader, device, args):
         output = forward_model(model, I0, I1, F12i, F21i, FIXED_T, roi, args.amp)
         l1_total += frame_l1_loss(output[0], IT).item()
         psnr_total += psnr(output[0], IT)
+        ssim_total += ssim_metric(output[0], IT, MEAN)
         if net is not None:
             a = ((output[0] + mean).clamp(0, 1) * 2) - 1
             b = ((IT + mean).clamp(0, 1) * 2) - 1
@@ -603,7 +656,12 @@ def evaluate(model, loader, device, args):
         n += 1
     model.train()
     n = max(n, 1)
-    return l1_total / n, psnr_total / n, (lpips_total / n if net is not None else None)
+    return {
+        'l1': l1_total / n,
+        'psnr': psnr_total / n,
+        'ssim': ssim_total / n,
+        'lpips': lpips_total / n if net is not None else None,
+    }
 
 
 if __name__ == '__main__':
