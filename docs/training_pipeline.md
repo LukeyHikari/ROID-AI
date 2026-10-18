@@ -305,6 +305,56 @@ Model load: `model.load_state_dict(torch.load(part2_ckpt)['state_dict'], strict=
 
 Output: final trained model for evaluation/inference.
 
+### Part 3 variant: SSIM-targeted loss
+
+**Motivation:**
+Evaluation on 2000 clips (one-sided Wilcoxon signed-rank test against AnimeInterp)
+shows that ROID-AI's baseline (trained with L1 + 0.1 x LPIPS) achieves significantly
+superior LPIPS (large margin) and Chamfer distance (smaller margin), but SSIM
+improvement is not statistically significant (ROID-AI 0.9552 vs AnimeInterp 0.9583,
+with AnimeInterp winning on a majority of clips).
+This experimental fine-tuning variant trades a portion of the LPIPS headroom for
+higher SSIM by directly optimizing an SSIM loss term, without degrading Chamfer
+distance.
+
+**CLI Flags:**
+- `--ssim_weight` (float, default `0.0`): weight on a `(1 - SSIM)` loss term.
+  When > 0, computes a differentiable float32 SSIM matching the evaluation
+  scorer's skimage configuration (uniform 7x7 window, `data_range=2.0`,
+  `use_sample_covariance=True`, valid convolution).
+- `--l1_weight` (float, default `1.0`): weight on the L1 reconstruction loss (default `1.0`).
+- `--select_metric` (`lpips` | `ssim` | `psnr`, default `lpips`): validation metric
+  governing `best.pth` selection. For `ssim` and `psnr`, higher is better; for
+  `lpips`, lower is better.
+
+**Checkpoint & Cache Isolation:**
+Auto-resume scans for numbered checkpoints in `--checkpoint_dir`. The SSIM run
+must always be pointed to a separate checkpoint directory (e.g. `checkpoints/ATD12K_ssim`)
+so it neither resumes from nor overwrites the L1+LPIPS baseline run.
+Note that `motion_scores.npy` (used for hard-clip sampling) is cached per
+`checkpoint_dir`; copy `motion_scores.npy` from `checkpoints/ATD12K/` into the new
+checkpoint directory to bypass the initial dataset scan and skip recomputation.
+
+**Example Command:**
+
+```bash
+python train/atd_12k.py \
+  --trainset_root <train> --flow_root <flow> \
+  --valset_root <val> --val_flow_root <val_flow> \
+  --part2_ckpt checkpoints/QVI960/199.pth \
+  --lpips_weight 0 --ssim_weight 5 \
+  --select_metric ssim \
+  --checkpoint_dir checkpoints/ATD12K_ssim \
+  --log_file train_atd12k_ssim.log
+```
+
+**Results:**
+
+| Configuration | PSNR (dB) | SSIM | LPIPS (x100) | Chamfer | Notes |
+|---|---|---|---|---|---|
+| Part 3 baseline (L1 + 0.1 x LPIPS) | | 0.9552 | | | Locked spec baseline |
+| Part 3 SSIM-targeted (L1 + 5 x (1-SSIM)) | | | | | `--ssim_weight 5 --lpips_weight 0` |
+
 ---
 
 ## Phase handoff artifacts
