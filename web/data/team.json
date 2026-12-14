@@ -4,7 +4,7 @@
     "name": "Jeim Vincent Ushiyama",
     "role": "Project Lead | Researcher | Developer",
     "bio": "Spearheaded the development of a region-aware Video Frame Interpolation framework for anime production, extending AnimeInterp with ROI-guided prioritization and deformable convolutions. His work spans the full project, from model design to the public-facing research platform. ",
-    "image": "assets/images/team-member-1.jpg",
+    "image": "assets/images/Team_Jeim.png",
     "social": {
       "github": "https://github.com/Jeim25",
       "linkedin": "#",
@@ -21,7 +21,7 @@
     "name": "Luke Alexander Pons",
     "role": "Lead Developer | Researcher",
     "bio": "Directed the system architecture of an enhanced animation frame interpolation model built upon Deformable Convolutional Neural Networks and Region of Interest maps.",
-    "image": "assets/images/team-member-2.jpg",
+    "image": "assets/images/Team_Luke.jpeg",
     "social": {
       "github": "https://github.com/LukeyHikari",
       "linkedin": "#",
@@ -31,7 +31,7 @@
     "contributions": [
       "Implemented the feature extraction and flow estimation components using Python and PyTorch.",
       "Deployed model training on Google Cloud with checkpoint saving and resumability to mitigate virtual machine interruptions.",
-      "Containerized the training pipeline using Docker to ensure reproducibility across different machines."
+      "Containerized the model and training pipeline using Docker to ensure reproducibility across different machines."
     ]
   },
   {
@@ -39,7 +39,7 @@
     "name": "Kerr Matthew Nallos",
     "role": "Researcher | Developer",
     "bio": "Contributed to the development of a model for automated anime in-betweening, with an emphasis on improving motion interpolation accuracy.",
-    "image": "assets/images/team-member-3.jpg",
+    "image": "assets/images/Team_Kerr.jpg",
     "social": {
       "github": "https://github.com/kerr72104",
       "linkedin": "#",
@@ -56,7 +56,7 @@
     "name": "Will Andrew Mercado",
     "role": "Researcher | Developer",
     "bio": "Implemented the model's synthesis components and established the evaluation framework used to validate output quality.",
-    "image": "assets/images/team-member-4.jpg",
+    "image": "assets/images/Team_Will.jpeg",
     "social": {
       "github": "https://github.com/MercxW",
       "linkedin": "#",
