@@ -1,0 +1,34 @@
+x-common: &common
+  build: .
+  image: roid-ai:latest
+  working_dir: /workspace
+  shm_size: "16gb"
+  environment:
+    - OMP_NUM_THREADS=1
+    - TORCH_HOME=/workspace/checkpoints/torch_cache
+  volumes:
+    - ./datasets:/workspace/datasets
+    - ./checkpoints:/workspace/checkpoints
+    - ./outputs:/workspace/outputs
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  train:
+    <<: *common
+    stdin_open: true
+    tty: true
+
+  web:
+    <<: *common
+    ports:
+      - "5000:5000"
+      - "8080:8080"
+    command: >
+      bash -c "python web/server.py &
+               python -m http.server 8080 --directory web"
